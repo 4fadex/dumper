@@ -1,0 +1,3523 @@
+-- Dumper universel : code, remotes, attributs, prompts, textes et arbre de n'importe quel jeu.
+-- Fonctionne aussi quand l'API de décompilation est en panne (pseudo-code reconstruit sur place).
+-- 4 fichiers en sortie. Si le jeu plante, relance : il reprend où il s'était arrêté.
+local Config = {
+	Folder = "Dumps",
+	Decompile = true, -- false : pseudo-code local seulement, rapide et sans API
+	Workers = 2,
+	Delay = 0.35, -- pause entre deux appels à l'API
+	Retries = 2,
+	Timeout = 25,
+	Tree = true,
+	TreeLines = 60000,
+	MaxScript = 500000, -- au-delà (octets), pas de reconstruction locale : trop de mémoire
+	SkipRoblox = true, -- ignore les scripts standards de Roblox (PlayerModule...)
+	Anonymize = true, -- retire pseudos et UserIds des joueurs présents
+	PartSize = 6000000,
+	Interface = true, -- false : démarre tout de suite, sans fenêtre
+}
+
+------------------------------------------------------------------------ Décompilateur local
+-- Bytecode Luau (versions 3 à 14, et 100) vers pseudo-code, sans réseau.
+local Lifter = (function()
+	local Lifter = {}
+
+	local OPS = {}
+	local OP = {}
+
+	for name in ([[
+	NOP BREAK LOADNIL LOADB LOADN LOADK MOVE GETGLOBAL SETGLOBAL GETUPVAL SETUPVAL CLOSEUPVALS GETIMPORT
+	GETTABLE SETTABLE GETTABLEKS SETTABLEKS GETTABLEN SETTABLEN NEWCLOSURE NAMECALL CALL RETURN JUMP JUMPBACK
+	JUMPIF JUMPIFNOT JUMPIFEQ JUMPIFLE JUMPIFLT JUMPIFNOTEQ JUMPIFNOTLE JUMPIFNOTLT ADD SUB MUL DIV MOD POW
+	ADDK SUBK MULK DIVK MODK POWK AND OR ANDK ORK CONCAT NOT MINUS LENGTH NEWTABLE DUPTABLE SETLIST FORNPREP
+	FORNLOOP FORGLOOP FORGPREP_INEXT FASTCALL3 FORGPREP_NEXT NATIVECALL GETVARARGS DUPCLOSURE PREPVARARGS LOADKX
+	JUMPX FASTCALL COVERAGE CAPTURE SUBRK DIVRK FASTCALL1 FASTCALL2 FASTCALL2K FORGPREP JUMPXEQKNIL JUMPXEQKB
+	JUMPXEQKN JUMPXEQKS IDIV IDIVK GETUDATAKS SETUDATAKS NAMECALLUDATA NEWCLASSMEMBER CALLFB CMPPROTO FASTPCALL
+	NEWCLASS CONSTRUCT FINCONSTRUCT GETPRIVATEFIELD SETPRIVATEFIELD]]):gmatch("%S+") do
+		OPS[OP.count or 0] = name
+		OP[name] = OP.count or 0
+		OP.count = (OP.count or 0) + 1
+	end
+
+	local function set(text)
+		local result = {}
+
+		for name in text:gmatch("%S+") do
+			result[name] = true
+		end
+
+		return result
+	end
+
+	local HAS_AUX = set([[GETGLOBAL SETGLOBAL GETIMPORT GETTABLEKS SETTABLEKS NAMECALL JUMPIFEQ JUMPIFLE JUMPIFLT
+	JUMPIFNOTEQ JUMPIFNOTLE JUMPIFNOTLT NEWTABLE SETLIST FORGLOOP LOADKX FASTCALL2 FASTCALL2K FASTCALL3 JUMPXEQKNIL
+	JUMPXEQKB JUMPXEQKN JUMPXEQKS GETUDATAKS SETUDATAKS NAMECALLUDATA NEWCLASSMEMBER CALLFB CMPPROTO NEWCLASS
+	CONSTRUCT GETPRIVATEFIELD SETPRIVATEFIELD]])
+	local ALIASES = { GETUDATAKS = "GETTABLEKS", SETUDATAKS = "SETTABLEKS", NAMECALLUDATA = "NAMECALL", CALLFB = "CALL", FORGPREP_INEXT = "FORGPREP", FORGPREP_NEXT = "FORGPREP", JUMPX = "JUMP", LOADKX = "LOADK" }
+	local IGNORED = set("NOP BREAK CLOSEUPVALS PREPVARARGS NATIVECALL FASTCALL FASTCALL1 FASTCALL2 FASTCALL2K FASTCALL3 FASTPCALL COVERAGE CAPTURE CONSTRUCT FINCONSTRUCT CMPPROTO")
+	local CONDITIONAL = set("JUMPIF JUMPIFNOT JUMPIFEQ JUMPIFLE JUMPIFLT JUMPIFNOTEQ JUMPIFNOTLE JUMPIFNOTLT JUMPXEQKNIL JUMPXEQKB JUMPXEQKN JUMPXEQKS")
+	local BINARY = { ADD = "+", SUB = "-", MUL = "*", DIV = "/", MOD = "%", POW = "^", IDIV = "//", AND = "and", OR = "or" }
+	local BINARY_K = { ADDK = "+", SUBK = "-", MULK = "*", DIVK = "/", MODK = "%", POWK = "^", IDIVK = "//", ANDK = "and", ORK = "or" }
+	local BINARY_RK = { SUBRK = "-", DIVRK = "/" }
+	local UNARY = { NOT = "not ", MINUS = "-", LENGTH = "#" }
+	local KEYWORDS = set("and break do else elseif end false for function if in local nil not or repeat return then true until while continue self")
+	local PURE = set([[LOADNIL LOADN LOADK LOADB MOVE GETGLOBAL GETUPVAL GETIMPORT GETTABLE GETTABLEKS GETTABLEN NAMECALL CALL
+	CONCAT NOT MINUS LENGTH NEWTABLE FASTCALL FASTCALL1 FASTCALL2 FASTCALL2K FASTCALL3 NOP COVERAGE]])
+	local INLINE_LIMIT = 160
+	local WINDOW = 80
+	local MAX_RETRIES = 20000
+	local EMPTY = table.freeze({})
+
+	-- Called inside every long loop; the host may yield here.
+	local breathe = function() end
+
+	for _, group in ipairs({ BINARY, BINARY_K, BINARY_RK }) do
+		for name in pairs(group) do
+			PURE[name] = true
+		end
+	end
+
+	function Lifter.parse(data)
+		local source, at = buffer.fromstring(data), 0
+
+		local function u8()
+			at = at + 1
+			return buffer.readu8(source, at - 1)
+		end
+
+		local function u32()
+			at = at + 4
+			return buffer.readu32(source, at - 4)
+		end
+
+		local function f64()
+			at = at + 8
+			return buffer.readf64(source, at - 8)
+		end
+
+		local function f32()
+			at = at + 4
+			return buffer.readf32(source, at - 4)
+		end
+
+		local function varint()
+			local result, scale = 0, 1
+
+			repeat
+				local byte = u8()
+				result = result + (byte % 128) * scale
+				scale = scale * 128
+			until byte < 128
+
+			return result
+		end
+
+		local chunk = { version = u8(), strings = {}, protos = {} }
+
+		if chunk.version == 0 then
+			error("bytecode d'erreur : " .. data:sub(2, 200), 0)
+		end
+
+		local types = chunk.version >= 4 and u8() or 0
+
+		for index = 1, varint() do
+			if index % 256 == 0 then
+				breathe()
+			end
+
+			local length = varint()
+			chunk.strings[index] = buffer.readstring(source, at, length)
+			at = at + length
+		end
+
+		if types == 3 then
+			while u8() ~= 0 do
+				varint()
+			end
+		end
+
+		local function constant(proto)
+			local kind = u8()
+
+			if kind == 0 then
+				return { kind = "nil" }
+			elseif kind == 1 then
+				return { kind = "boolean", value = u8() ~= 0 }
+			elseif kind == 2 then
+				return { kind = "number", value = f64() }
+			elseif kind == 3 then
+				return { kind = "string", value = chunk.strings[varint()] or "" }
+			elseif kind == 4 then
+				return { kind = "import", value = u32() }
+			elseif kind == 5 or kind == 8 then
+				local entries = {}
+
+				for index = 1, varint() do
+					local key = varint()
+					local value = kind == 8 and u32() or 0xFFFFFFFF
+					entries[index] = { key, value < 0x80000000 and value or nil }
+				end
+
+				return { kind = "table", value = entries }
+			elseif kind == 6 then
+				return { kind = "closure", value = varint() }
+			elseif kind == 7 or kind == 11 then
+				local read = kind == 7 and f32 or f64
+				local x, y, z = read(), read(), read()
+				read()
+				return { kind = "vector", value = { x, y, z } }
+			elseif kind == 9 then
+				local negative = u8() ~= 0
+				return { kind = "number", value = varint() * (negative and -1 or 1) }
+			elseif kind == 10 then
+				local name = varint()
+				local privateFields, privateMethods = u8(), u8()
+
+				for _ = 1, varint() + varint() - privateFields - privateMethods do
+					varint()
+				end
+
+				return { kind = "class", value = name }
+			end
+
+			error("constante inconnue : " .. kind, 0)
+		end
+
+		for index = 0, varint() - 1 do
+			local size = chunk.version >= 12 and varint() or nil
+			local start = at
+			local proto = { id = index, code = {}, constants = {}, children = {} }
+			proto.stack, proto.params, proto.upvalues, proto.vararg = u8(), u8(), u8(), u8() ~= 0
+
+			if chunk.version >= 4 then
+				u8()
+				at = at + varint()
+			end
+
+			proto.size = varint()
+
+			for pc = 0, proto.size - 1 do
+				if pc % 512 == 0 then
+					breathe()
+				end
+
+				proto.code[pc] = u32()
+			end
+
+			for slot = 0, varint() - 1 do
+				if slot % 256 == 0 then
+					breathe()
+				end
+
+				proto.constants[slot] = constant(proto)
+			end
+
+			for slot = 0, varint() - 1 do
+				proto.children[slot] = varint()
+			end
+
+			proto.line = varint()
+			proto.name = chunk.strings[varint()]
+
+			if size then
+				at = start + size
+			else
+				if u8() ~= 0 then
+					local gap = u8()
+					at = at + proto.size + (bit32.rshift(proto.size - 1, gap) + 1) * 4
+				end
+
+				if u8() ~= 0 then
+					for _ = 1, varint() do
+						varint()
+						varint()
+						varint()
+						u8()
+					end
+
+					for _ = 1, varint() do
+						varint()
+					end
+				end
+
+				if chunk.version >= 11 then
+					for _ = 1, varint() do
+						u8()
+						varint()
+					end
+				end
+			end
+
+			chunk.protos[index] = proto
+		end
+
+		chunk.main = varint()
+
+		-- Roblox multiplies opcodes by 227; every function ends with RETURN, which
+		-- tells both encodings apart.
+		local main = chunk.protos[chunk.main]
+		local last = main.code[main.size - 1] % 256
+		chunk.multiplier = last == OP.RETURN and 1 or 203
+
+		if last * chunk.multiplier % 256 ~= OP.RETURN then
+			error("encodage d'opcodes inconnu", 0)
+		end
+
+		return chunk
+	end
+
+	function Lifter.quote(text)
+		return '"' .. text:gsub('[%c"\\]', function(character)
+			return character == "\n" and "\\n" or character == "\t" and "\\t" or character == '"' and '\\"' or character == "\\" and "\\\\" or string.format("\\%03d", character:byte())
+		end) .. '"'
+	end
+
+	function Lifter.isName(text)
+		return text:match("^[%a_][%w_]*$") ~= nil and not KEYWORDS[text] or text == "self"
+	end
+
+	function Lifter.number(value)
+		if value ~= value then
+			return "(0/0)"
+		elseif value == math.huge then
+			return "math.huge"
+		elseif value == -math.huge then
+			return "-math.huge"
+		elseif value == 0 and 1 / value < 0 then
+			return "-0"
+		elseif value % 1 == 0 and math.abs(value) < 1e15 then
+			return string.format("%d", value)
+		end
+
+		local short = string.format("%.14g", value)
+		return tonumber(short) == value and short or string.format("%.17g", value)
+	end
+
+	function Lifter.index(key)
+		return Lifter.isName(key) and "." .. key or "[" .. Lifter.quote(key) .. "]"
+	end
+
+	function Lifter.constant(proto, slot)
+		local entry = proto.constants[slot]
+
+		if not entry then
+			return "nil --[[K" .. tostring(slot) .. "?]]"
+		elseif entry.kind == "string" then
+			return Lifter.quote(entry.value)
+		elseif entry.kind == "number" then
+			return Lifter.number(entry.value)
+		elseif entry.kind == "vector" then
+			return string.format("Vector3.new(%s, %s, %s)", Lifter.number(entry.value[1]), Lifter.number(entry.value[2]), Lifter.number(entry.value[3]))
+		elseif entry.kind == "import" then
+			return Lifter.import(proto, entry.value)
+		end
+
+		return tostring(entry.value)
+	end
+
+	function Lifter.import(proto, id)
+		local parts = {}
+
+		for index = 1, bit32.rshift(id, 30) do
+			local name = proto.constants[bit32.extract(id, 30 - index * 10, 10)].value
+			parts[index] = index == 1 and name or Lifter.index(name)
+		end
+
+		return table.concat(parts)
+	end
+
+	-- Variable name suggested by the call that produced the value.
+	function Lifter.hint(text)
+		return text:match('GetService%("([%w_]+)"%)$') or text:match('Child%("([^"]+)"[^()]*%)$') or text:match("^require%(.-([%w_]+)%)$") or text:match('^Instance%.new%("(%w+)"')
+	end
+
+	-- The operators of an expression without what its strings and brackets hold.
+	function Lifter.bare(text)
+		return (text:gsub('\\.', ""):gsub('"[^"]*"', '""'):gsub("%b()", "()"):gsub("%b{}", "{}"):gsub("%b[]", "[]"))
+	end
+
+	-- Loosest and / or outside any bracket: "and", "or", "mixed" or nil.
+	function Lifter.connective(text)
+		local bare = Lifter.bare(text)
+		local both, either = bare:find(" and ", 1, true), bare:find(" or ", 1, true)
+		return both and either and "mixed" or both and "and" or either and "or" or nil
+	end
+
+	-- Calls known to return exactly one value need no parentheses.
+	function Lifter.single(text)
+		local target = text:match("^[%w_%.]+%(")
+
+		if target then
+			return target:find("^to%l+%(") or target:find("^type") or target:find("^math%.") or target:find("%.new%($") or target == "require(" or target == "string.format(" or target == "table.concat(" or target == "setmetatable("
+		end
+
+		local method = text:match(":([%w_]+)%([^()]*%)$")
+		return method and (method:find("^Get") or method:find("^Find") or method:find("^Is") or method == "WaitForChild" or method == "Clone" or method == "Connect") ~= nil
+	end
+
+	-- Most instructions touch one or two registers: tables are made on demand.
+	function Lifter.mark(item, field, register, value)
+		if item[field] == EMPTY then
+			item[field] = {}
+		end
+
+		item[field][register] = value
+	end
+
+	-- Decoded instructions plus the registers each one reads and writes.
+	function Lifter.decode(chunk, proto)
+		local list, pc, multi = {}, 0, 0
+
+		while pc < proto.size do
+			local word = proto.code[pc]
+			local name = OPS[word % 256 * chunk.multiplier % 256] or "NOP"
+			local d = bit32.rshift(word, 16)
+			local e = bit32.rshift(word, 8)
+			local item = {
+				pc = pc,
+				raw = name,
+				op = ALIASES[name] or name,
+				a = bit32.extract(word, 8, 8),
+				b = bit32.extract(word, 16, 8),
+				c = bit32.rshift(word, 24),
+				d = d >= 0x8000 and d - 0x10000 or d,
+				next = pc + (HAS_AUX[name] and 2 or 1),
+				aux = HAS_AUX[name] and proto.code[pc + 1] or nil,
+				uses = EMPTY,
+				defs = EMPTY,
+				kept = EMPTY,
+				reads = EMPTY,
+				writes = EMPTY,
+			}
+
+			if pc % 128 == 0 then
+				breathe()
+			end
+
+			if name == "JUMPX" then
+				item.target = pc + 1 + (e >= 0x800000 and e - 0x1000000 or e)
+			elseif CONDITIONAL[name] or name == "JUMP" or name == "JUMPBACK" or name:find("^FOR") then
+				item.target = pc + 1 + item.d
+			elseif name == "LOADB" and item.c > 0 then
+				item.target = pc + 1 + item.c
+			end
+
+			if name == "GETUDATAKS" or name == "SETUDATAKS" or name == "NAMECALLUDATA" then
+				item.aux = item.aux % 65536
+			end
+
+			list[pc] = item
+			pc = item.next
+		end
+
+		pc = 0
+
+		while pc < proto.size do
+			local item = list[pc]
+			local op, a, b, c = item.op, item.a, item.b, item.c
+
+			if pc % 128 == 0 then
+				breathe()
+			end
+
+			local function use(from, to)
+				for register = from, to or from do
+					if item.uses[register] then
+						item.twice = item.twice or {}
+						item.twice[register] = true
+					end
+
+					Lifter.mark(item, "uses", register, true)
+				end
+			end
+
+			local function def(from, to)
+				for register = from, to or from do
+					Lifter.mark(item, "defs", register, true)
+				end
+			end
+
+			if op == "MOVE" or UNARY[op] or BINARY_K[op] or op == "GETTABLEKS" or op == "GETTABLEN" then
+				use(b)
+				def(a)
+			elseif BINARY[op] or op == "GETTABLE" then
+				use(b)
+				use(c)
+				def(a)
+			elseif BINARY_RK[op] then
+				use(c)
+				def(a)
+			elseif op == "CONCAT" then
+				use(b, c)
+				def(a)
+			elseif op == "SETGLOBAL" or op == "SETUPVAL" or op == "JUMPIF" or op == "JUMPIFNOT" or op:find("^JUMPXEQK") then
+				use(a)
+			elseif op == "SETTABLE" then
+				use(a)
+				use(b)
+				use(c)
+			elseif op == "SETTABLEKS" or op == "SETTABLEN" then
+				use(a)
+				use(b)
+			elseif CONDITIONAL[op] then
+				use(a)
+				use(item.aux)
+			elseif op == "CAPTURE" then
+				if a < 2 then
+					use(b)
+				end
+			elseif op == "NAMECALL" then
+				use(b)
+				def(a, a + 1)
+			elseif op == "CALL" then
+				item.multi = multi
+				use(a, b == 0 and multi - 1 or a + b - 1)
+				def(a, proto.stack)
+
+				if c == 0 then
+					multi = a
+				end
+			elseif op == "GETVARARGS" then
+				if b == 0 then
+					multi = a
+				else
+					def(a, a + b - 2)
+				end
+			elseif op == "RETURN" then
+				item.multi = multi
+				use(a, b == 0 and multi - 1 or a + b - 2)
+			elseif op == "SETLIST" then
+				item.multi = multi
+				use(a)
+				use(b, c == 0 and multi - 1 or b + c - 2)
+			elseif op == "FORNPREP" then
+				use(a, a + 2)
+				def(a + 2)
+			elseif op == "FORGPREP" then
+				local loop = list[item.target]
+				item.vars = loop and loop.op == "FORGLOOP" and loop.aux % 256 or 2
+				use(a, a + 2)
+				def(a, a + 2 + item.vars)
+			elseif op == "NEWCLASSMEMBER" then
+				use(a)
+				use(c)
+			elseif op == "GETPRIVATEFIELD" then
+				use(b)
+				def(a)
+			elseif op == "SETPRIVATEFIELD" then
+				use(a)
+				use(b)
+			elseif not IGNORED[op] and op ~= "FORNLOOP" and op ~= "FORGLOOP" and op ~= "JUMP" and op ~= "JUMPBACK" then
+				def(a)
+			end
+
+			pc = item.next
+		end
+
+		return list
+	end
+
+	-- Which registers are still needed when a basic block ends.
+	function Lifter.liveness(proto, list)
+		local leaders, pc = { [0] = true }, 0
+
+		while pc < proto.size do
+			local item = list[pc]
+
+			if item.target then
+				leaders[item.target] = true
+				leaders[item.next] = true
+			elseif item.op == "RETURN" then
+				leaders[item.next] = true
+			end
+
+			pc = item.next
+		end
+
+		local blocks, current = {}, nil
+		pc = 0
+
+		while pc < proto.size do
+			local item = list[pc]
+
+			if pc % 128 == 0 then
+				breathe()
+			end
+
+			if leaders[pc] then
+				current = { start = pc, uses = {}, defs = {}, liveIn = {}, liveOut = {}, nexts = {} }
+				table.insert(blocks, current)
+				blocks["at" .. pc] = current
+			end
+
+			for register in pairs(item.uses) do
+				if not current.defs[register] then
+					current.uses[register] = true
+				end
+			end
+
+			for register in pairs(item.defs) do
+				current.defs[register] = true
+			end
+
+			item.block = current
+
+			if leaders[item.next] or item.next >= proto.size then
+				if item.op ~= "RETURN" and item.op ~= "JUMP" and item.op ~= "JUMPBACK" and item.op ~= "FORGPREP" and not (item.op == "LOADB" and item.target) then
+					table.insert(current.nexts, item.next)
+				end
+
+				if item.target then
+					table.insert(current.nexts, item.target)
+				end
+			end
+
+			pc = item.next
+		end
+
+		Lifter.capturedWrites(proto, list, blocks)
+
+		for _, block in ipairs(blocks) do
+			for register in pairs(block.uses) do
+				block.liveIn[register] = true
+			end
+		end
+
+		local changed = true
+
+		while changed do
+			changed = false
+
+			for index = #blocks, 1, -1 do
+				local block = blocks[index]
+
+				if index % 64 == 0 then
+					breathe()
+				end
+
+				for _, start in ipairs(block.nexts) do
+					local follower = blocks["at" .. start]
+
+					for register in pairs(follower and follower.liveIn or {}) do
+						if not block.liveOut[register] then
+							block.liveOut[register] = true
+
+							if not block.defs[register] and not block.liveIn[register] then
+								block.liveIn[register] = true
+								changed = true
+							end
+						end
+					end
+				end
+			end
+		end
+
+		Lifter.webs(proto, list, blocks)
+		return leaders, blocks
+	end
+
+	local function walkBlock(proto, list, block, visit)
+		breathe()
+		local pc = block.start
+
+		while pc < proto.size and list[pc].block == block do
+			visit(list[pc])
+			pc = list[pc].next
+		end
+	end
+
+	-- While a closure holds a register by reference, writing to it still updates
+	-- the same variable, so such a write also counts as a use.
+	function Lifter.capturedWrites(proto, list, blocks)
+		local changed = true
+
+		for _, block in ipairs(blocks) do
+			block.openIn = {}
+		end
+
+		while changed do
+			changed = false
+
+			for _, block in ipairs(blocks) do
+				local open = table.clone(block.openIn)
+
+				walkBlock(proto, list, block, function(item)
+					if item.op == "CAPTURE" and item.a == 1 then
+						open[item.b] = true
+					elseif item.op == "CLOSEUPVALS" then
+						for register in pairs(open) do
+							if register >= item.a then
+								open[register] = nil
+							end
+						end
+					elseif item.op ~= "CALL" then
+						for register in pairs(item.defs) do
+							if open[register] then
+								Lifter.mark(item, "uses", register, true)
+								Lifter.mark(item, "kept", register, true)
+							end
+						end
+					elseif item.c > 1 then
+						for register = item.a, item.a + item.c - 2 do
+							if open[register] then
+								Lifter.mark(item, "uses", register, true)
+								Lifter.mark(item, "kept", register, true)
+							end
+						end
+					end
+				end)
+
+				for _, start in ipairs(block.nexts) do
+					local follower = blocks["at" .. start]
+
+					for register in pairs(follower and open or {}) do
+						if not follower.openIn[register] then
+							follower.openIn[register] = true
+							changed = true
+						end
+					end
+				end
+			end
+		end
+
+		for _, block in ipairs(blocks) do
+			block.uses, block.defs = {}, {}
+
+			walkBlock(proto, list, block, function(item)
+				for register in pairs(item.uses) do
+					if not block.defs[register] then
+						block.uses[register] = true
+					end
+				end
+
+				for register in pairs(item.defs) do
+					block.defs[register] = true
+				end
+			end)
+		end
+	end
+
+	-- One register serves several source variables. A web groups the writes and
+	-- reads that belong together, so each variable gets its own name.
+	function Lifter.webs(proto, list, blocks)
+		local function find(web)
+			local top = web
+
+			while top.parent do
+				top = top.parent
+			end
+
+			-- Shorten the chain for the next lookup.
+			while web.parent and web.parent ~= top do
+				web.parent, web = top, web.parent
+			end
+
+			return top
+		end
+
+		local function join(first, second)
+			first, second = find(first), find(second)
+
+			if first ~= second then
+				second.parent = first
+			end
+		end
+
+		-- Reachability first: optimised code contains dead blocks.
+		local stack = { blocks[1] }
+
+		while #stack > 0 do
+			local block = table.remove(stack)
+
+			if block and not block.reached then
+				block.reached = true
+
+				for _, start in ipairs(block.nexts) do
+					table.insert(stack, blocks["at" .. start])
+				end
+			end
+		end
+
+		proto.parameters = {}
+
+		for _, block in ipairs(blocks) do
+			block.webIn = {}
+
+			for register in pairs(block.liveIn) do
+				block.webIn[register] = {}
+			end
+		end
+
+		for register = 0, proto.params - 1 do
+			proto.parameters[register] = blocks[1] and blocks[1].webIn[register] or {}
+		end
+
+		for _, block in ipairs(blocks) do
+			local current = table.clone(block.webIn)
+
+			walkBlock(proto, list, block, function(item)
+				for register in pairs(item.uses) do
+					current[register] = current[register] or {}
+					Lifter.mark(item, "reads", register, current[register])
+				end
+
+				for register in pairs(item.defs) do
+					if item.op == "CALL" and register > item.a + item.c - 2 then
+						current[register] = nil
+					else
+						local web = item.kept[register] and current[register] or {}
+						current[register] = web
+						Lifter.mark(item, "writes", register, web)
+					end
+				end
+			end)
+
+			for _, start in ipairs(block.nexts) do
+				local follower = blocks["at" .. start]
+
+				for register, web in pairs(follower and follower.webIn or {}) do
+					if current[register] then
+						join(web, current[register])
+					end
+				end
+			end
+		end
+
+		for register, web in pairs(proto.parameters) do
+			web = find(web)
+			web.name = "a" .. proto.id .. "_" .. register
+			web.declared = true
+			web.writes = 1
+			proto.parameters[register] = web
+		end
+
+		for _, block in ipairs(blocks) do
+			walkBlock(proto, list, block, function(item)
+				for register, web in pairs(item.reads) do
+					web = find(web)
+					item.reads[register] = web
+
+					if block.reached then
+						web.first = math.min(web.first or item.pc, item.pc)
+						web.last = math.max(web.last or item.pc, item.pc)
+						web.firstRead = math.min(web.firstRead or item.pc, item.pc)
+						web.count = (web.count or 0) + (item.twice and item.twice[register] and 2 or 1)
+					end
+
+					if item.op == "CAPTURE" and item.a == 1 then
+						web.captured = true
+					end
+				end
+
+				for register, web in pairs(item.writes) do
+					web = find(web)
+					item.writes[register] = web
+
+					if block.reached then
+						web.writes = (web.writes or 0) + 1
+						web.firstWrite = math.min(web.firstWrite or item.pc, item.pc)
+						web.first = math.min(web.first or item.pc, item.pc)
+						web.last = math.max(web.last or item.pc, item.pc)
+					end
+				end
+			end)
+		end
+	end
+
+	function Lifter.lift(chunk, proto, upvalues, out, depth)
+		local list = Lifter.decode(chunk, proto)
+		local leaders, blocks = Lifter.liveness(proto, list)
+		local pending, loops, gotos, incoming = {}, {}, {}, {}
+		local header = { names = {}, depth = depth }
+		local regions = { { kind = "root", start = 0, stop = math.huge, anchor = header } }
+		local serial, order, emitted = 0, 0, 0
+		local deferred, journal, limits, previous = nil, {}, {}, {}
+		local broken, undone = false, 0
+		local presettled = {}
+		local multi, triple, pc
+
+		table.insert(out, header)
+		pc = 0
+
+		while pc < proto.size do
+			local item = list[pc]
+
+			previous[item.next] = item
+
+			if item.target then
+				incoming[item.target] = (incoming[item.target] or 0) + 1
+			end
+
+			if item.target and item.target <= pc and (item.op == "JUMPBACK" or item.op == "JUMP") and item.block.reached then
+				loops[item.target] = math.max(loops[item.target] or 0, pc)
+			end
+
+			pc = item.next
+		end
+
+		local function emit(text, inverse)
+			emitted = emitted + 1
+			table.insert(out, { text = text, depth = depth, inverse = inverse })
+		end
+
+		local function title(web)
+			if not web.name then
+				serial = serial + 1
+				web.name = "v" .. proto.id .. "_" .. serial
+			end
+
+			return web.name
+		end
+
+		-- Names of the variables the current instruction reads and writes.
+		local function name(register)
+			local item = list[pc]
+			return title(item.reads[register] or item.writes[register] or { name = "r" .. register })
+		end
+
+		local function result(register)
+			return list[pc].writes[register] or { name = "r" .. register, declared = true }
+		end
+
+		local function suggest(web, hint)
+			hint = hint and hint:gsub("[^%w_]", "")
+
+			if web.name or not hint or #hint > 40 or not Lifter.isName(hint) then
+				return
+			end
+
+			local count = (chunk.used[hint] or 0) + 1
+			chunk.used[hint] = count
+			web.name = count == 1 and hint or hint .. "_" .. count
+			chunk.used[web.name] = chunk.used[web.name] or 1
+		end
+
+		-- "local" at the first write when that block covers the whole variable,
+		-- otherwise declared just before the block that does.
+		local function declare(web)
+			if web.declared then
+				return ""
+			end
+
+			web.declared = true
+			table.insert(journal, function()
+				web.declared = nil
+			end)
+			local index = #regions
+
+			while index > 1 and ((web.last or 0) >= regions[index].stop or (web.first or 0) < regions[index].start) do
+				index = index - 1
+			end
+
+			if index == #regions and (web.firstRead or math.huge) >= (web.firstWrite or 0) then
+				return "local "
+			end
+
+			local names = (regions[index + 1] or regions[index]).anchor.names
+			table.insert(names, title(web))
+			table.insert(journal, function()
+				table.remove(names)
+			end)
+			return ""
+		end
+
+		local function isLive(register, from)
+			local item = list[from]
+			local block, at = item.block, item.next
+
+			while at < proto.size and list[at].block == block do
+				if list[at].uses[register] then
+					return true
+				elseif list[at].defs[register] then
+					return false
+				end
+
+				at = list[at].next
+			end
+
+			return block.liveOut[register] == true
+		end
+
+		local function render(value)
+			if not value.entries then
+				return value.text
+			end
+
+			local parts, length = {}, 0
+
+			for index, entry in ipairs(value.entries) do
+				parts[index] = entry
+				length = length + #entry
+			end
+
+			if #parts == 0 then
+				return "{}"
+			elseif length < 90 then
+				return "{ " .. table.concat(parts, ", ") .. " }"
+			end
+
+			return "{\n\t" .. table.concat(parts, ",\n"):gsub("\n", "\n\t") .. "\n}"
+		end
+
+		local function store(web, text)
+			emit(declare(web) .. title(web) .. " = " .. text)
+		end
+
+		local function settle(register)
+			local value = pending[register]
+
+			if value then
+				pending[register] = nil
+
+				if value.effect then
+					suggest(value.web, Lifter.hint(render(value)))
+				end
+
+				store(value.web, render(value))
+			end
+		end
+
+		local function ordered()
+			local registers = {}
+
+			for register in pairs(pending) do
+				table.insert(registers, register)
+			end
+
+			table.sort(registers, function(first, second)
+				return pending[first].order < pending[second].order
+			end)
+
+			return registers
+		end
+
+		-- A call held for inlining still has to run if nothing reads it.
+		local function drop(register)
+			local held = pending[register]
+			pending[register] = nil
+
+			if held and held.effect then
+				local text = render(held)
+				emit((held.kind == "atom" and text:sub(-1) == ")" and text:sub(1, 1) ~= "(" and "" or "local _ = ") .. text)
+			end
+		end
+
+		local deps, volatile, effectful
+
+		local function begin()
+			deps, volatile, effectful = {}, false, false
+		end
+
+		local function value(register, wrap)
+			local held = pending[register]
+
+			if held and (held.entries or held.method) and isLive(register, pc) and not held.method then
+				settle(register)
+				deps[register] = true
+				return title(held.web)
+			end
+
+			if not held then
+				local web = list[pc].reads[register]
+				deps[register] = true
+				volatile = volatile or web ~= nil and web.captured == true
+				return name(register)
+			end
+
+			for dependency in pairs(held.deps) do
+				deps[dependency] = true
+			end
+
+			volatile = volatile or held.volatile
+			local text = render(held)
+
+			-- An inlined call is written once, where its only reader is.
+			if held.effect then
+				pending[register] = nil
+				effectful = true
+
+				-- A call made before a test cannot move behind it.
+				if deferred and held.order <= deferred.order then
+					broken = true
+				end
+			end
+
+			if wrap == "last" then
+				return held.effect and held.kind == "atom" and not Lifter.single(text) and "(" .. text .. ")" or text
+			end
+
+			return wrap and held.kind ~= "atom" and (wrap == "index" or held.kind ~= "literal") and "(" .. text .. ")" or text
+		end
+
+		local function release(register)
+			for _, other in ipairs(ordered()) do
+				if other ~= register and pending[other] and pending[other].deps[register] then
+					if isLive(other, pc) then
+						settle(other)
+					else
+						drop(other)
+					end
+				end
+			end
+
+			drop(register)
+		end
+
+		local function hold(register, text, kind, entries, free)
+			local held = { text = text, kind = kind, deps = deps, volatile = volatile, entries = entries, web = result(register), effect = effectful }
+			release(register)
+			order = order + 1
+			held.order = order
+			local recursive = deps[register]
+			held.deps[register] = nil
+			pending[register] = held
+
+			local item = list[pc]
+			local follower = list[item.next]
+			local operand = follower and (follower.op == "JUMPIF" or follower.op == "JUMPIFNOT") and follower.a == register and (limits[follower.pc] or 1) > 0 or deferred and deferred.stop == item.next and deferred.register == register
+			local repeated = (held.web.count or 0) > 1 and (kind ~= "literal" and not free and not entries or held.effect) and not operand
+
+			if recursive or repeated or held.web.captured or not entries and #text > INLINE_LIMIT then
+				settle(register)
+			end
+		end
+
+		-- Values that read mutable state must be written down before it changes.
+		local function sideEffect()
+			for _, register in ipairs(ordered()) do
+				local held = pending[register]
+
+				if held and (held.volatile or not isLive(register, pc)) then
+					if isLive(register, pc) then
+						settle(register)
+					else
+						drop(register)
+					end
+				end
+			end
+		end
+
+		local function flush()
+			local live = list[pc].block.liveOut
+
+			for _, register in ipairs(ordered()) do
+				if live[register] then
+					settle(register)
+				else
+					drop(register)
+				end
+			end
+
+			pending = {}
+		end
+
+		local function arguments(from, to, tail)
+			local parts = {}
+
+			for register = from, to do
+				table.insert(parts, value(register, register == to and not tail and "last"))
+			end
+
+			if tail then
+				table.insert(parts, tail)
+			end
+
+			return table.concat(parts, ", ")
+		end
+
+		local function loop()
+			for index = #regions, 1, -1 do
+				if regions[index].kind == "loop" then
+					return regions[index]
+				end
+			end
+		end
+
+		-- Marks a spot where declarations can still be added later.
+		local function anchor()
+			local spot = { names = {}, depth = depth }
+			table.insert(out, spot)
+			return spot
+		end
+
+		local function open(kind, stop, spot, extra)
+			local region = extra or {}
+			region.kind, region.stop, region.anchor = kind, stop, spot
+			region.start = region.start or pc
+			table.insert(regions, region)
+			depth = depth + 1
+		end
+
+		local function close(text)
+			table.remove(regions)
+			depth = depth - 1
+
+			if text then
+				emit(text)
+			end
+		end
+
+		-- The compiler sends jumps to jumps straight to the end of the chain.
+		local function resolve(target)
+			while list[target] and list[target].op == "JUMP" and list[target].target > target do
+				target = list[target].target
+			end
+
+			return target
+		end
+
+		-- A jump whose block was only reached through the chain still counts.
+		local function revive(block)
+			if block and not block.reached then
+				block.reached = true
+				table.insert(journal, function()
+					block.reached = false
+				end)
+			end
+		end
+
+		local function leave(target)
+			local around = loop()
+
+			if around and around.exit and resolve(target) == resolve(around.exit) then
+				if target ~= around.exit then
+					revive(list[around.exit].block)
+				end
+
+				return "break"
+			elseif around and (target == around.latch or target == around.head) then
+				return "continue"
+			end
+
+			if not gotos[target] then
+				gotos[target] = true
+				table.insert(journal, function()
+					gotos[target] = nil
+				end)
+			end
+
+			return "goto L" .. target
+		end
+
+		-- A jump past the current block often lands where the block's own closing
+		-- jump goes: it then simply leaves the block.
+		local function reach(target, region)
+			if target <= region.stop then
+				return target
+			end
+
+			local at, tail = list[region.stop], previous[region.stop]
+
+			if at and at.op == "JUMP" and at.target == target then
+				return region.stop
+			elseif tail and tail.op == "JUMP" and tail.target == target and tail.pc > pc then
+				-- After a `return` this jump looks dead, but the block now ends on it.
+				revive(tail.block)
+				return tail.pc
+			end
+		end
+
+		local function jump(item)
+			local top = regions[#regions]
+			local outer = regions[#regions - 1]
+
+			local after = item.next
+
+			while after < item.target and not list[after].block.reached do
+				after = list[after].next
+			end
+
+			local around = loop()
+
+			if item.target == after and not (around and after > around.latch) then
+				return
+			elseif top.kind == "if" and top.stop == item.next and item.target > pc and reach(item.target, outer) then
+				local start, stop = top.start, reach(item.target, outer)
+				close("else")
+				open("else", stop, top.anchor, { start = start })
+			else
+				emit(leave(item.target))
+			end
+		end
+
+		local function clonePending()
+			local copy = {}
+
+			for register, held in pairs(pending) do
+				copy[register] = table.clone(held)
+				copy[register].deps = table.clone(held.deps)
+				copy[register].entries = held.entries and table.clone(held.entries)
+			end
+
+			return copy
+		end
+
+		local function snapshot(item)
+			return { item = item, pending = clonePending(), size = #out, emitted = emitted, journal = #journal, outer = deferred, depth = 1, regions = table.clone(regions), level = depth }
+		end
+
+		local function adjust(target, amount)
+			incoming[target] = (incoming[target] or 0) + amount
+			table.insert(journal, function()
+				incoming[target] = incoming[target] - amount
+			end)
+		end
+
+		local function logical(left, operator, right)
+			local function wrap(text)
+				local found = Lifter.connective(text)
+				return found and found ~= operator and "(" .. text .. ")" or text
+			end
+
+			return wrap(left) .. " " .. operator .. " " .. wrap(right)
+		end
+
+		-- `x = a == b` compiles to a jump over two LOADB: fold it back.
+		local function foldBoolean(item, condition, inverse)
+			local first = list[item.next]
+			local second = first and list[first.next]
+
+			if not second or first.op ~= "LOADB" or second.op ~= "LOADB" or first.a ~= second.a or first.b == second.b then
+				return
+			elseif item.target ~= second.pc or first.target ~= second.next or incoming[second.pc] ~= 1 then
+				return
+			end
+
+			pc = second.pc
+			local web = result(second.a)
+			web.writes = web.writes - 1
+			adjust(second.next, -1)
+			table.insert(journal, function()
+				web.writes = web.writes + 1
+			end)
+
+			local text = second.b == 1 and condition or inverse
+
+			-- A bare truthiness test is not a boolean on its own.
+			if not (text:find("^not ") or Lifter.bare(text):find(" [=~<>]=? ")) or Lifter.connective(text) then
+				text = "not not (" .. text .. ")"
+			end
+
+			hold(second.a, text, "op")
+			return second
+		end
+
+		-- Can everything up to the next test (or up to the join) be one operand?
+		local function operand(item, register)
+			local at, written, target = item.next, {}, blocks["at" .. item.target]
+
+			local function clean()
+				for other in pairs(written) do
+					if other ~= register and target.liveIn[other] then
+						return false
+					end
+				end
+
+				return true
+			end
+
+			for _ = 1, WINDOW do
+				local step = list[at]
+
+				if not step or not target or (incoming[at] or 0) > 0 then
+					return
+				elseif CONDITIONAL[step.op] then
+					return clean() and step or nil
+				elseif not PURE[step.op] or step.target or step.op == "CALL" and step.c ~= 2 and step.c ~= 0 then
+					return
+				end
+
+				if step.op == "CALL" then
+					written[step.a] = true
+				else
+					for other in pairs(step.defs) do
+						written[other] = true
+					end
+				end
+
+				if step.next == item.target then
+					return register and written[register] and clean() and step or nil, true
+				end
+
+				at = step.next
+			end
+		end
+
+		-- `c and 1 or x` compiles to two arms writing the same register.
+		local function diamond(item)
+			local tail = previous[item.target]
+			local finish = tail and tail.op == "JUMP" and tail.pc > item.pc and tail.target > item.target and tail.target
+			local join = finish and blocks["at" .. finish]
+
+			if not join or incoming[item.target] ~= 1 then
+				return
+			end
+
+			local written = {}
+
+			local function arm(at, stop)
+				local last
+
+				for _ = 1, WINDOW do
+					local step = list[at]
+
+					if at == stop then
+						return last
+					elseif not step or at > stop then
+						return
+					elseif CONDITIONAL[step.op] or step.op == "JUMP" then
+						if step.target <= at or step.target > finish then
+							return
+						end
+
+						last = nil
+					elseif not PURE[step.op] or step.target or step.op == "CALL" and step.c ~= 2 and step.c ~= 0 then
+						return
+					elseif step.op == "CALL" then
+						written[step.a], last = true, step.a
+					else
+						last = nil
+
+						for other in pairs(step.defs) do
+							written[other] = true
+							last = step.a == other and other or last
+						end
+					end
+
+					at = step.next
+				end
+			end
+
+			local register = arm(item.next, tail.pc)
+
+			if not register or arm(item.target, finish) ~= register or not join.liveIn[register] then
+				return
+			end
+
+			for other in pairs(written) do
+				if other ~= register and join.liveIn[other] then
+					return
+				end
+			end
+
+			return register, tail, finish
+		end
+
+		local function rollback(state)
+			pc, pending, emitted, deferred = state.item.pc, state.pending, state.emitted, state.outer
+			regions, depth = state.regions, state.level
+			broken, undone = false, undone + 1
+
+			-- Later tests get a fresh chance once this one is settled.
+			for at in pairs(limits) do
+				if at > pc then
+					limits[at] = nil
+				end
+			end
+
+			-- First failure: write down older values, then try once more.
+			if state.depth == 1 and not presettled[pc] then
+				presettled[pc] = true
+			else
+				limits[pc] = state.depth - 1
+			end
+
+			while #out > state.size do
+				table.remove(out)
+			end
+
+			while #journal > state.journal do
+				table.remove(journal)()
+			end
+		end
+
+		-- Closes every `a or b` / `a and b` whose last operand ends here.
+		local function complete(at)
+			while deferred and deferred.stop == at do
+				local state = deferred
+				local held = pending[state.register]
+
+				if not held then
+					return false
+				end
+
+				for register, other in pairs(pending) do
+					if register ~= state.register and other.effect and other.order > state.order then
+						return false
+					end
+				end
+
+				if state.tail and not state.first then
+					local text = render(held)
+					state.first, state.stop = text, state.finish
+					state.constant = held.kind == "literal" and text ~= "nil" and text ~= "false"
+					state.volatile, state.effect = held.volatile or state.volatile, held.effect or state.effect
+
+					for register in pairs(held.deps) do
+						state.deps[register] = true
+					end
+
+					if held.effect and not state.constant then
+						return false
+					end
+
+					pending[state.register] = nil
+					adjust(state.item.target, -1)
+					return true
+				end
+
+				local web = held.web
+
+				if state.tail then
+					if held.effect and not state.constant then
+						return false
+					elseif state.constant then
+						state.text, state.operator = logical(state.text, "and", state.first), "or"
+					else
+						held.text, held.entries, held.kind = "(if " .. state.text .. " then " .. state.first .. " else " .. render(held) .. ")", nil, "atom"
+					end
+				end
+
+				local merged = { text = state.operator and logical(state.text, state.operator, render(held)) or held.text, kind = state.operator and "op" or "atom", deps = held.deps, volatile = held.volatile or state.volatile, web = web, order = held.order, effect = held.effect or state.effect }
+
+				for register in pairs(state.deps) do
+					merged.deps[register] = true
+				end
+
+				-- The test and the skipped write disappear into the expression.
+				local writes, count = web.writes, web.count
+				web.writes, web.count = writes - ((state.counted or state.tail) and 1 or 0), count - (state.tail and 0 or 1)
+				table.insert(journal, function()
+					web.writes, web.count = writes, count
+				end)
+
+				adjust(at, -1)
+				pending[state.register] = merged
+				deferred = state.outer
+
+				if not (deferred and deferred.stop == at) and ((web.count or 0) > 1 or web.writes > 1 or web.captured or merged.deps[state.register] or #merged.text > INLINE_LIMIT) then
+					settle(state.register)
+				end
+			end
+
+			return true
+		end
+
+		local function branch(item, condition, inverse, effect)
+			flush()
+			local stop = item.target > item.next and reach(item.target, regions[#regions])
+
+			if stop and stop >= item.next then
+				local spot = anchor()
+				emit("if " .. inverse .. " then")
+				out[#out].other = condition
+				open("if", stop, spot)
+			elseif item.target ~= item.next then
+				emit("if " .. condition .. " then", inverse)
+				depth = depth + 1
+				emit(leave(item.target))
+				depth = depth - 1
+				emit("end")
+			elseif effect then
+				emit("local _ = " .. condition)
+			end
+		end
+
+		-- Returns the instruction to continue after, or nil to retry from `pc`.
+		local function conditional(item, condition)
+			if presettled[pc] then
+				for _, register in ipairs(ordered()) do
+					if pending[register] and pending[register].volatile and not item.uses[register] and isLive(register, pc) then
+						settle(register)
+					end
+				end
+			end
+
+			local state = snapshot(item)
+			local simple = item.op == "JUMPIF" or item.op == "JUMPIFNOT"
+			local counted = simple and pending[item.a] ~= nil
+
+			if counted and (limits[state.item.pc] or 1) == 0 and isLive(item.a, pc) then
+				settle(item.a)
+				counted = false
+			end
+
+			-- A call result still read after the test cannot vanish into it.
+			local needed = counted and pending[item.a].effect and isLive(item.a, pc)
+			local yes, no = condition(item)
+			local effect = effectful
+
+			if broken then
+				deferred.item = deferred.origin
+				rollback(deferred)
+				return
+			end
+
+			local text = simple and (item.op == "JUMPIF" and yes or no)
+			local operator = item.op == "JUMPIF" and "or" or "and"
+			local merges = 0
+			local oldest
+
+			while deferred and not deferred.stop and (deferred.item.target == item.target or deferred.item.target == item.next) do
+				local first = deferred
+				broken = emitted > first.limit
+
+				for _, held in pairs(pending) do
+					broken = broken or held.effect and held.order > first.order
+				end
+
+				if broken then
+					deferred.item = deferred.origin
+					rollback(deferred)
+					return
+				end
+
+				if first.item.target == item.target then
+					yes, no = logical(first.yes, "or", yes), logical(first.no, "and", no)
+					text = nil
+				else
+					text = operator == "or" and text and logical(first.no, "and", text) or nil
+					yes, no = logical(first.no, "and", yes), logical(first.yes, "or", no)
+				end
+
+				for register in pairs(first.deps) do
+					deps[register] = true
+				end
+
+				adjust(first.item.target, -1)
+				volatile = volatile or first.volatile
+				effect = effect or first.effect
+				merges = merges + first.depth
+				oldest = first.order
+				deferred = first.outer
+
+				-- Undoing the whole condition restarts at its first test.
+				state = { item = first.origin, pending = first.pending, size = first.size, emitted = first.emitted, journal = first.journal, outer = first.outer, depth = merges + 1, regions = first.regions, level = first.level }
+			end
+
+			local folded = foldBoolean(item, yes, no)
+
+			if folded then
+				return folded
+			end
+
+			local target = blocks["at" .. item.target]
+			local wanted = text and target and target.liveIn[item.a] and item.a or nil
+			local speculative = 0
+			local outer = deferred
+
+			while outer do
+				speculative = speculative + (outer.stop and 0 or 1)
+				outer = outer.outer
+			end
+
+			if item.target > item.next and state.depth <= (limits[state.item.pc] or math.huge) and speculative < 3 and undone < MAX_RETRIES then
+				local step, whole = operand(item, wanted)
+				local isValue = step and wanted and (whole or step.target > step.pc and step.target < item.target or step.target == item.target and step.a == item.a and (step.op == "JUMPIF" or step.op == "JUMPIFNOT"))
+
+				if step and (isValue or not whole and not (wanted and counted) and not needed) then
+					state.origin, state.item = state.item, item
+					state.deps, state.volatile, state.effect, state.order = deps, volatile, effect, order
+					state.yes, state.no = yes, no
+
+					if isValue then
+						state.register, state.stop, state.text, state.operator, state.counted = item.a, item.target, text, operator, counted
+						pending[item.a] = nil
+					end
+
+					state.limit = emitted
+					deferred = state
+					return item
+				end
+
+				local register, tail, finish = diamond(item)
+
+				if register and not needed and not (wanted and counted) then
+					state.origin, state.item = state.item, item
+					state.deps, state.volatile, state.effect, state.order = deps, volatile, effect, order
+					state.register, state.stop, state.text, state.tail, state.finish = register, tail.pc, no, tail, finish
+					pending[register] = nil
+					state.limit = emitted
+					deferred = state
+					return item
+				end
+			end
+
+			-- Work done for one side only must not leak in front of the `if`.
+			local leaked = needed or counted and wanted ~= nil
+
+			for register, held in pairs(pending) do
+				if oldest and held.order > oldest and list[pc].block.liveOut[register] then
+					leaked = true
+				end
+			end
+
+			if leaked then
+				state.depth = math.max(1, merges)
+				rollback(state)
+				return
+			elseif deferred then
+				deferred.item = deferred.origin
+				rollback(deferred)
+				return
+			end
+
+			branch(item, yes, no, effect)
+			return item
+		end
+
+		local function closure(register, id)
+			local child, own = chunk.protos[id], result(register)
+			local item = list[list[pc].next]
+			local captured, map, parameters, selfCopy = 0, {}, {}, nil
+			suggest(own, child.name)
+
+			while item and item.op == "CAPTURE" do
+				local source = item.b
+				local web = item.reads[source]
+				local entry
+
+				if item.a == 2 then
+					entry = upvalues[source] or { text = "up" .. source }
+				else
+					if web ~= own and pending[source] then
+						settle(source)
+					end
+
+					if item.a == 0 and (web.writes or 0) > 1 then
+						chunk.captures = chunk.captures + 1
+						entry = { text = "cap" .. chunk.captures }
+						selfCopy = web == own and entry.text or selfCopy
+						emit("local " .. entry.text .. (web == own and "" or " = " .. title(web)))
+					else
+						entry = { text = title(web), mutable = item.a == 1 }
+					end
+				end
+
+				map[captured] = entry
+				captured = captured + 1
+				item = list[item.next]
+			end
+
+			begin()
+			release(register)
+
+			for index = 0, child.params - 1 do
+				table.insert(parameters, "a" .. child.id .. "_" .. index)
+			end
+
+			if child.vararg then
+				table.insert(parameters, "...")
+			end
+
+			local prefix = declare(own)
+			local signature = "(" .. table.concat(parameters, ", ") .. ")"
+			emit(prefix ~= "" and "local function " .. title(own) .. signature or title(own) .. " = function" .. signature .. (child.name and " -- " .. child.name or ""))
+			local size = #out
+			local ok, reason = pcall(Lifter.lift, chunk, child, map, out, depth + 1)
+
+			-- One unreadable function must not cost the whole script.
+			if not ok then
+				while #out > size do
+					table.remove(out)
+				end
+
+				depth = depth + 1
+				emit("-- [fonction illisible] " .. tostring(reason):gsub("[\r\n]+", " "))
+				depth = depth - 1
+			end
+
+			emit("end")
+
+			if selfCopy then
+				emit(selfCopy .. " = " .. title(own))
+			end
+		end
+
+		local function condition(item)
+			local op = item.op
+			begin()
+
+			if op == "JUMPIF" or op == "JUMPIFNOT" then
+				local held = pending[item.a]
+				local yes = value(item.a)
+				local no = "not " .. (held and held.kind == "op" and "(" .. yes .. ")" or yes)
+
+				if op == "JUMPIF" then
+					return yes, no
+				end
+
+				return no, yes
+			elseif op:find("^JUMPXEQK") then
+				local left = value(item.a, true)
+				local right = op == "JUMPXEQKNIL" and "nil" or op == "JUMPXEQKB" and tostring(item.aux % 2 == 1) or Lifter.constant(proto, item.aux % 0x1000000)
+
+				if item.aux >= 0x80000000 then
+					return left .. " ~= " .. right, left .. " == " .. right
+				end
+
+				return left .. " == " .. right, left .. " ~= " .. right
+			end
+
+			local left, right = value(item.a, true), value(item.aux, true)
+
+			if op == "JUMPIFEQ" then
+				return left .. " == " .. right, left .. " ~= " .. right
+			elseif op == "JUMPIFNOTEQ" then
+				return left .. " ~= " .. right, left .. " == " .. right
+			end
+
+			local test = left .. (op:find("LE$") and " <= " or " < ") .. right
+
+			if op:find("NOT") then
+				return "not (" .. test .. ")", test
+			end
+
+			return test, "not (" .. test .. ")"
+		end
+
+		local function assignMany(first, count, text)
+			local targets, fresh = {}, {}
+
+			for register = first, first + count - 1 do
+				local web = result(register)
+
+				if declare(web) ~= "" then
+					table.insert(fresh, title(web))
+				end
+
+				table.insert(targets, title(web))
+			end
+
+			local all = table.concat(targets, ", ")
+
+			if #fresh == #targets then
+				emit("local " .. all .. " = " .. text)
+				return
+			elseif #fresh > 0 then
+				emit("local " .. table.concat(fresh, ", "))
+			end
+
+			emit(all .. " = " .. text)
+		end
+
+		local function call(item)
+			local a, c = item.a, item.c
+			local follower = list[item.next]
+			local block = follower and follower.target and blocks["at" .. follower.target]
+			local tested = c == 2 and block and (follower.op == "JUMPIF" or follower.op == "JUMPIFNOT") and follower.a == a and (limits[follower.pc] or 1) > 0
+			local closing = c == 2 and deferred and deferred.stop == item.next and deferred.register == a
+			begin()
+
+			local target = pending[a]
+			local first = a + 1
+			local text
+
+			if target and target.method then
+				text, first = value(a), a + 2
+			else
+				text = value(a, "index")
+			end
+
+			local last = item.b == 0 and item.multi - 1 or a + item.b - 1
+			text = text .. "(" .. arguments(first, last, item.b == 0 and multi or nil) .. ")"
+
+			for register = a, proto.stack do
+				drop(register)
+			end
+
+			sideEffect()
+
+			for register = a, proto.stack do
+				release(register)
+			end
+
+			if c == 0 then
+				multi = text
+			elseif c == 1 or c == 2 and not isLive(a, pc) then
+				emit((text:sub(1, 1) == "(" and ";" or "") .. text)
+			elseif c == 4 and follower and follower.op == "FORGPREP" and follower.a == a then
+				triple = text
+			elseif c == 2 then
+				local web = result(a)
+
+				if (tested or closing or web.count == 1 and web.writes == 1) and not web.captured and #text <= INLINE_LIMIT then
+					order = order + 1
+					pending[a] = { text = text, kind = "atom", deps = deps, volatile = true, effect = true, order = order, web = web }
+					deps[a] = nil
+				else
+					suggest(web, Lifter.hint(text))
+					store(web, text)
+				end
+			else
+				assignMany(a, c - 1, text)
+			end
+		end
+
+		-- Field writes on a table still being built stay inside its constructor.
+		local function assign(item, base, key, field)
+			local held = pending[base]
+			begin()
+			local text = value(item.a)
+
+			if held and held.entries and pending[base] == held and not deps[base] and #held.entries < 5000 then
+				table.insert(held.entries, field and Lifter.isName(field) and field .. " = " .. text or (field and "[" .. Lifter.quote(field) .. "]" or "[" .. key() .. "]") .. " = " .. text)
+
+				for dependency in pairs(deps) do
+					held.deps[dependency] = true
+				end
+
+				held.volatile = held.volatile or volatile
+					held.effect = held.effect or effectful
+				return
+			end
+
+			local target = value(base, "index") .. (field and Lifter.index(field) or "[" .. key() .. "]")
+			sideEffect()
+			emit((target:sub(1, 1) == "(" and ";" or "") .. target .. " = " .. text)
+		end
+
+		pc = 0
+
+		while pc < proto.size do
+			local item = list[pc]
+			local op, a, b, c = item.op, item.a, item.b, item.c
+
+			if pc % 64 == 0 then
+				breathe()
+			end
+
+			while #regions > 1 and regions[#regions].stop == pc and regions[#regions].kind ~= "loop" do
+				-- Values computed inside the block are written inside it.
+				if not leaders[pc] and item.block.reached then
+					flush()
+				end
+
+				close("end")
+			end
+
+			if leaders[pc] then
+				table.insert(out, { label = pc, depth = depth, owner = gotos })
+			end
+
+			if loops[pc] and loops[pc] < regions[#regions].stop then
+				local spot = anchor()
+				emit("while true do")
+				open("loop", loops[pc], spot, { head = pc, latch = loops[pc], exit = list[loops[pc]].next })
+			end
+
+			if not item.block.reached then
+				op = "UNREACHABLE"
+			end
+
+			if op == "LOADNIL" then
+				begin()
+				hold(a, "nil", "literal")
+			elseif op == "LOADB" then
+				begin()
+				hold(a, tostring(b ~= 0), "literal")
+			elseif op == "LOADN" then
+				begin()
+				hold(a, tostring(item.d), item.d < 0 and "op" or "literal")
+			elseif op == "LOADK" then
+				begin()
+				local text = Lifter.constant(proto, item.raw == "LOADKX" and item.aux or item.d)
+				hold(a, text, text:sub(1, 1) == "-" and "op" or "literal")
+			elseif op == "MOVE" then
+				begin()
+				local held = pending[b]
+				local kind = held and held.kind or "atom"
+				local text = value(b)
+				held = pending[b] == held and held or nil
+
+				if held and held.entries then
+					hold(a, nil, "op", held.entries)
+					pending[b] = nil
+				else
+					hold(a, text, kind)
+				end
+			elseif op == "GETGLOBAL" then
+				begin()
+				volatile = true
+				hold(a, proto.constants[item.aux].value, "atom")
+			elseif op == "SETGLOBAL" then
+				begin()
+				local text = value(a)
+				sideEffect()
+				emit(proto.constants[item.aux].value .. " = " .. text)
+			elseif op == "GETUPVAL" then
+				local upvalue = upvalues[b] or { text = "up" .. b }
+				begin()
+				volatile = upvalue.mutable
+				hold(a, upvalue.text, "atom", nil, not upvalue.mutable)
+			elseif op == "SETUPVAL" then
+				begin()
+				local text = value(a)
+				sideEffect()
+				emit((upvalues[b] and upvalues[b].text or "up" .. b) .. " = " .. text)
+			elseif op == "GETIMPORT" then
+				begin()
+				hold(a, Lifter.import(proto, item.aux), "atom", nil, true)
+			elseif op == "GETTABLE" or op == "GETTABLEKS" or op == "GETTABLEN" then
+				begin()
+				local field = op == "GETTABLEKS" and proto.constants[item.aux].value
+				local text = value(b, "index") .. (field and Lifter.index(field) or "[" .. (op == "GETTABLE" and value(c) or tostring(c + 1)) .. "]")
+				volatile = true
+				suggest(result(a), field)
+				hold(a, text, "atom")
+			elseif op == "SETTABLE" then
+				assign(item, b, function()
+					return value(c)
+				end)
+			elseif op == "SETTABLEKS" then
+				assign(item, b, nil, proto.constants[item.aux].value)
+			elseif op == "SETTABLEN" then
+				assign(item, b, function()
+					return tostring(c + 1)
+				end)
+			elseif op == "NEWCLOSURE" then
+				closure(a, proto.children[item.d])
+			elseif op == "DUPCLOSURE" then
+				closure(a, proto.constants[item.d].value)
+			elseif op == "NAMECALL" then
+				begin()
+				local method = proto.constants[item.aux].value
+				local text = value(b, "index") .. ":" .. method
+				deps[a] = nil
+				release(a)
+				order = order + 1
+				pending[a] = { text = text, kind = "atom", deps = deps, effect = effectful, order = order, web = result(a), method = true }
+			elseif op == "CALL" then
+				call(item)
+			elseif op == "GETVARARGS" then
+				if b == 0 then
+					multi = "..."
+				else
+					begin()
+
+					for register = a, a + b - 2 do
+						release(register)
+					end
+
+					if b > 1 then
+						assignMany(a, b - 1, "...")
+					end
+				end
+			elseif op == "RETURN" then
+				begin()
+				local text = arguments(a, b == 0 and item.multi - 1 or a + b - 2, b == 0 and multi or nil)
+
+				for _, register in ipairs(ordered()) do
+					drop(register)
+				end
+
+				if text ~= "" or item.next < proto.size then
+					-- Luau only allows return at the end of a block.
+					local isLast = item.next >= proto.size or regions[#regions].stop == item.next
+					emit(isLast and "return " .. text or "do return " .. text .. " end")
+				end
+			elseif BINARY[op] or BINARY_K[op] or BINARY_RK[op] then
+				begin()
+				local left = BINARY_RK[op] and Lifter.constant(proto, b) or value(b, true)
+				local right = BINARY_K[op] and Lifter.constant(proto, c) or value(c, true)
+
+				if right:sub(1, 1) == "-" then
+					right = "(" .. right .. ")"
+				end
+
+				hold(a, left .. " " .. (BINARY[op] or BINARY_K[op] or BINARY_RK[op]) .. " " .. right, "op")
+			elseif op == "CONCAT" then
+				begin()
+				local parts = {}
+
+				for register = b, c do
+					table.insert(parts, value(register, true))
+				end
+
+				hold(a, table.concat(parts, " .. "), "op")
+			elseif UNARY[op] then
+				begin()
+				local text = UNARY[op] .. value(b, true)
+				volatile = volatile or op == "LENGTH"
+				hold(a, text, "op")
+			elseif op == "NEWTABLE" then
+				begin()
+				hold(a, nil, "op", {})
+			elseif op == "DUPTABLE" then
+				local entries = {}
+
+				for _, entry in ipairs(proto.constants[item.d].value) do
+					local key = proto.constants[entry[1]].value
+
+					if entry[2] then
+						table.insert(entries, (Lifter.isName(tostring(key)) and tostring(key) or "[" .. Lifter.constant(proto, entry[1]) .. "]") .. " = " .. Lifter.constant(proto, entry[2]))
+					end
+				end
+
+				begin()
+				hold(a, nil, "op", entries)
+			elseif op == "SETLIST" then
+				local held = pending[a]
+				begin()
+
+				if held and held.entries and item.aux == 1 then
+					for register = b, c == 0 and item.multi - 1 or b + c - 2 do
+						table.insert(held.entries, value(register, c ~= 0 and register == b + c - 2 and "last"))
+					end
+
+					if c == 0 then
+						table.insert(held.entries, multi)
+					end
+
+					for dependency in pairs(deps) do
+						held.deps[dependency] = true
+					end
+
+					held.volatile = held.volatile or volatile
+					held.effect = held.effect or effectful
+				elseif held and held.entries and held.list == item.aux - 1 and c ~= 0 then
+					for register = b, b + c - 2 do
+						table.insert(held.entries, value(register, register == b + c - 2 and "last"))
+					end
+
+					for dependency in pairs(deps) do
+						held.deps[dependency] = true
+					end
+				else
+					settle(a)
+					local values = arguments(b, c == 0 and item.multi - 1 or b + c - 2, c == 0 and multi or nil)
+					emit("for index, item in { " .. values .. " } do " .. (held and title(held.web) or name(a)) .. "[index" .. (item.aux > 1 and " + " .. item.aux - 1 or "") .. "] = item end")
+					held = nil
+				end
+
+				if held and c ~= 0 then
+					held.list = item.aux + c - 2
+				end
+			elseif op == "FORNPREP" then
+				begin()
+				local start, limit, step = value(a + 2), value(a), value(a + 1)
+				pending[a], pending[a + 1], pending[a + 2] = nil, nil, nil
+				flush()
+				local spot = anchor()
+				result(a + 2).declared = true
+				emit("for " .. title(result(a + 2)) .. " = " .. start .. ", " .. limit .. (step ~= "1" and ", " .. step or "") .. " do")
+				local latch = item.target - 1
+				local at = item.next
+
+				while list[at] and at < latch do
+					if list[at].op == "FORNLOOP" and list[at].a == a and list[at].target == item.next then
+						latch = at
+					end
+
+					at = list[at].next
+				end
+
+				open("loop", latch, spot, { latch = latch, exit = list[latch].next, counted = true })
+			elseif op == "FORGPREP" then
+				begin()
+				local source = triple
+
+				if not source then
+					source = value(a)
+					local state, control = value(a + 1), value(a + 2)
+
+					if state ~= "nil" or control ~= "nil" then
+						source = source .. ", " .. state .. ", " .. control
+					end
+				end
+
+				triple = nil
+
+				for register = a, a + 2 do
+					pending[register] = nil
+				end
+
+				flush()
+				local variables, spot = {}, anchor()
+
+				for register = a + 3, a + 2 + item.vars do
+					result(register).declared = true
+					table.insert(variables, title(result(register)))
+				end
+
+				emit("for " .. table.concat(variables, ", ") .. " in " .. source .. " do")
+				local latch = list[item.target]
+				open("loop", item.target, spot, { latch = item.target, exit = latch and latch.next, counted = true })
+			elseif op == "FORNLOOP" or op == "FORGLOOP" then
+				flush()
+			elseif CONDITIONAL[op] then
+				local reached = conditional(item, condition)
+
+				if not reached then
+					continue
+				elseif reached ~= item then
+					item, op = reached, "FOLDED"
+				end
+			elseif deferred and deferred.tail == item then
+				adjust(item.target, -1)
+			elseif op == "JUMP" or op == "JUMPBACK" then
+				flush()
+				local top = regions[#regions]
+
+				if not (top.kind == "loop" and top.latch == pc and item.target <= pc) then
+					jump(item)
+				end
+			elseif op == "NEWCLASS" or op == "NEWCLASSMEMBER" or op == "GETPRIVATEFIELD" or op == "SETPRIVATEFIELD" then
+				emit(string.format("-- %s %d %d %d %s", op, a, b, c, tostring(item.aux)))
+			end
+
+			local failed = deferred and (broken or emitted > deferred.limit or deferred.stop == item.next and not complete(item.next))
+
+			-- Reaching the join without having merged also means the guess was wrong.
+			if deferred and (failed or item.next >= (deferred.stop or deferred.item.target)) then
+				deferred.item = deferred.origin
+				rollback(deferred)
+				continue
+			end
+
+			if op == "LOADB" and item.target then
+				flush()
+				jump(item)
+			elseif deferred then
+				-- Still inside one expression.
+			elseif leaders[item.next] and (not item.target or op == "FOLDED") and op ~= "RETURN" and op ~= "UNREACHABLE" and (incoming[item.next] or 0) > 0 then
+				flush()
+			end
+
+			local top = regions[#regions]
+
+			if top.kind == "loop" and top.latch == pc then
+				close("end")
+			end
+
+			pc = item.next
+		end
+
+		while #regions > 1 do
+			close("end")
+		end
+	end
+
+	-- Branches that only held unused values are left empty: write them shorter.
+	function Lifter.prune(lines)
+		local kept, changed = {}, false
+
+		for index, line in ipairs(lines) do
+			if index % 128 == 0 then
+				breathe()
+			end
+
+			local last = kept[#kept]
+			local isIf = last and last.text:find("^if .* then$")
+
+			if line.text == "else" and isIf and last.other then
+				last.text, last.other = "if " .. last.other .. " then", last.text:sub(4, -6)
+				changed = true
+			elseif line.text == "end" and last and last.text == "else" then
+				kept[#kept] = line
+				changed = true
+			elseif line.text == "end" and isIf then
+				last.text = last.text .. " end"
+				changed = true
+			else
+				table.insert(kept, line)
+			end
+		end
+
+		return changed and Lifter.prune(kept) or kept
+	end
+
+	-- Rebuilds elseif, while and repeat from the raw if / break shapes.
+	function Lifter.tidy(lines)
+		local size = #lines
+		local ends, stack = {}, {}
+
+		local function opens(text)
+			return text:find("^if .* then$") or text:find("^for .* do$") or text == "while true do" or text:find("^local function ") or text:find("= function%(.-%)[^\n]*$") and not text:find("end$")
+		end
+
+		for index, line in ipairs(lines) do
+			if index % 128 == 0 then
+				breathe()
+			end
+
+			if line.text == "end" then
+				local start = table.remove(stack)
+
+				if start then
+					ends[start] = index
+				end
+			elseif opens(line.text) then
+				table.insert(stack, index)
+			end
+		end
+
+		if #stack > 0 then
+			return lines
+		end
+
+		for index = size, 1, -1 do
+			local line = lines[index]
+
+			if index % 128 == 0 then
+				breathe()
+			end
+			local stop = ends[index]
+
+			if line.text == "while true do" then
+				local first, last = lines[index + 1], lines[stop - 3]
+
+				if first.inverse and lines[index + 2].text == "break" then
+					line.text = "while " .. first.inverse .. " do"
+					lines[index + 1].gone, lines[index + 2].gone, lines[index + 3].gone = true, true, true
+				elseif stop - 3 > index and last.inverse and lines[stop - 2].text == "break" and ends[stop - 3] == stop - 1 then
+					local safe = true
+
+					for inner = index, stop do
+						if lines[inner].text == "continue" or lines[inner].text:find("goto L", 1, true) then
+							safe = false
+							break
+						end
+					end
+
+					if safe then
+						line.text = "repeat"
+						last.gone, lines[stop - 2].gone, lines[stop - 1].gone = true, true, true
+						lines[stop].text = "until " .. last.text:sub(4, -6)
+					end
+				end
+			elseif line.text == "else" then
+				local follower = lines[index + 1]
+				local inner = ends[index + 1]
+
+				if follower.text:find("^if .* then$") and inner and lines[inner + 1].text == "end" and lines[inner + 1].depth == line.depth then
+					line.text = "elseif " .. follower.text:sub(4)
+					follower.gone, lines[inner].gone = true, true
+
+					for shift = index + 2, inner - 1 do
+						lines[shift].depth = lines[shift].depth - 1
+					end
+				end
+			end
+		end
+
+		return lines
+	end
+
+	-- Names the script reads as globals must not be reused for variables.
+	function Lifter.globals(chunk)
+		local used = {}
+
+		for _, proto in pairs(chunk.protos) do
+			for _, entry in pairs(proto.constants) do
+				if entry.kind == "import" then
+					used[Lifter.import(proto, entry.value):match("^[%w_]+") or ""] = 1
+				end
+			end
+
+			local pc = 0
+
+			while pc < proto.size do
+				local name = OPS[proto.code[pc] % 256 * chunk.multiplier % 256] or "NOP"
+
+				if name == "GETGLOBAL" or name == "SETGLOBAL" then
+					used[proto.constants[proto.code[pc + 1]].value] = 1
+				end
+
+				pc = pc + (HAS_AUX[name] and 2 or 1)
+			end
+		end
+
+		return used
+	end
+
+	-- Returns readable text, or nil plus the reason.
+	function Lifter.run(bytecode, pace)
+		breathe = pace or breathe
+
+		local ok, result = pcall(function()
+			local chunk = Lifter.parse(bytecode)
+			chunk.used, chunk.captures = Lifter.globals(chunk), 0
+			local out, flat, lines = {}, {}, {}
+			Lifter.lift(chunk, chunk.protos[chunk.main], {}, out, 0)
+
+			for _, line in ipairs(out) do
+				if line.names then
+					for index = 1, #line.names, 10 do
+						table.insert(flat, { depth = line.depth, text = "local " .. table.concat(line.names, ", ", index, math.min(index + 9, #line.names)) })
+					end
+				elseif line.label then
+					if line.owner[line.label] then
+						table.insert(flat, { depth = line.depth, text = "::L" .. line.label .. "::" })
+					end
+				else
+					table.insert(flat, line)
+				end
+			end
+
+			for _, line in ipairs(Lifter.tidy(Lifter.prune(flat))) do
+				breathe()
+
+				if not line.gone then
+					local tabs = string.rep("\t", line.depth)
+					table.insert(lines, tabs .. line.text:gsub("\n", "\n" .. tabs))
+				end
+			end
+
+			return table.concat(lines, "\n")
+		end)
+
+		if ok then
+			return result
+		end
+
+		return nil, tostring(result)
+	end
+
+	-- Last resort: the string table alone still shows names and remotes.
+	function Lifter.strings(bytecode)
+		local found = {}
+
+		for text in bytecode:gmatch("[%w%p ]+") do
+			if #text >= 4 then
+				table.insert(found, text)
+			end
+		end
+
+		return table.concat(found, "\n")
+	end
+
+	return Lifter
+end)()
+
+------------------------------------------------------------------------ Dumper
+
+-- Services.
+local players = game:GetService("Players")
+local coreGui = game:GetService("CoreGui")
+local tweenService = game:GetService("TweenService")
+local userInputService = game:GetService("UserInputService")
+local collectionService = game:GetService("CollectionService")
+local marketplaceService = game:GetService("MarketplaceService")
+
+local localPlayer = players.LocalPlayer
+local environment = getgenv and getgenv() or _G
+
+if not (writefile and makefolder and isfolder) then
+	warn("[Dumper] Ton exécuteur ne sait pas écrire de fichiers (writefile / makefolder) : impossible de dumper.")
+	return
+elseif environment.UniversalDumper then
+	pcall(environment.UniversalDumper)
+end
+
+local getBytecode = getscriptbytecode or dumpstring
+local readScript = decompile
+local IGNORED_ROOTS = { CoreGui = true, CorePackages = true, RobloxReplicatedStorage = true, RobloxPluginGuiService = true }
+local ROBLOX_SCRIPTS = { PlayerModule = true, PlayerScriptsLoader = true, RbxCharacterSounds = true, ChatScript = true, BubbleChat = true, ChatServiceRunner = true }
+local REMOTES = { RemoteEvent = true, RemoteFunction = true, UnreliableRemoteEvent = true }
+local BINDABLES = { BindableEvent = true, BindableFunction = true }
+local CALLS = { ":FireServer", ":InvokeServer", ".OnClientEvent", ".OnClientInvoke", ".FireServer", ".InvokeServer" }
+local BREAKER_FAILS = 6
+local BREAKER_PAUSE = 20
+local BREAKER_TRIPS = 3
+local FRAME_BUDGET = 0.008
+local MEMORY_LIMIT = 20000 -- textes gardés en mémoire pour aller plus vite
+local GROUP_LIMIT = 15000
+local STRINGS_LIMIT = 100000
+
+local State = { running = false, paused = false, stopped = false, phase = "Prêt", detail = "", done = 0, total = 0 }
+local Breaker = { fails = 0, trips = 0, resumeAt = 0, reason = nil }
+local root, sliceStart = nil, os.clock()
+
+-- Spreads long loops over many frames so that the game keeps running.
+local function pace()
+	if os.clock() - sliceStart > FRAME_BUDGET then
+		task.wait()
+		sliceStart = os.clock()
+	end
+
+	while State.paused and not State.stopped do
+		task.wait(0.1)
+	end
+end
+
+local function setPhase(phase, total)
+	State.phase, State.detail, State.done, State.total = phase, "", 0, total or 0
+	print("[Dumper] " .. phase)
+end
+
+local function ensureFolder(path)
+	if not isfolder(path) then
+		makefolder(path)
+	end
+end
+
+local function save(name, lines)
+	local ok, reason = pcall(writefile, root .. "/" .. name, type(lines) == "table" and table.concat(lines, "\n") or lines)
+
+	if not ok then
+		warn("[Dumper] Écriture impossible : " .. name .. " (" .. tostring(reason) .. ")")
+	end
+
+	return ok
+end
+
+------------------------------------------------------------------------ Noms
+
+local Secrets, Cleaned, cleanedCount = {}, {}, 0
+
+local function loadSecrets()
+	Secrets, Cleaned = {}, {}
+
+	if not Config.Anonymize then
+		return
+	end
+
+	for index, player in ipairs(players:GetPlayers()) do
+		local alias = player == localPlayer and "LocalPlayer" or "Joueur" .. index
+		table.insert(Secrets, { text = player.Name, alias = alias })
+		table.insert(Secrets, { text = tostring(player.UserId), alias = alias .. "Id" })
+
+		if player.DisplayName ~= player.Name then
+			table.insert(Secrets, { text = player.DisplayName, alias = alias, display = true })
+		end
+	end
+
+	table.sort(Secrets, function(first, second)
+		return #first.text > #second.text
+	end)
+end
+
+-- Display names are often plain words, so they are only removed from GUI text.
+local function clean(text, isDisplayed)
+	local key = isDisplayed and "\0" .. text or text
+
+	if Cleaned[key] then
+		return Cleaned[key]
+	end
+
+	local result = text
+
+	for _, secret in ipairs(Secrets) do
+		if (not secret.display or isDisplayed) and result:find(secret.text, 1, true) then
+			local pattern = secret.text:gsub("%p", "%%%0")
+
+			if #secret.text < 6 then
+				pattern = "%f[%w_]" .. pattern .. "%f[^%w_]"
+			end
+
+			result = result:gsub(pattern, secret.alias)
+		end
+	end
+
+	-- A big map holds hundreds of thousands of different values.
+	if cleanedCount >= MEMORY_LIMIT then
+		Cleaned, cleanedCount = {}, 0
+	end
+
+	Cleaned[key], cleanedCount = result, cleanedCount + 1
+	return result
+end
+
+local function pathOf(instance)
+	local parts = {}
+	local current = instance
+
+	while current and current ~= game do
+		local name = current == localPlayer and "LocalPlayer" or clean(current.Name)
+		table.insert(parts, 1, name:find("^[%a_][%w_]*$") and "." .. name or "[" .. string.format("%q", name) .. "]")
+		current = current.Parent
+	end
+
+	local path = table.concat(parts)
+	path = path:sub(1, 1) == "." and path:sub(2) or path
+	return current == game and path or "nil." .. path
+end
+
+local function describe(value)
+	local kind = typeof(value)
+
+	if kind == "string" then
+		local text = clean(value)
+		return string.format("%q", #text > 300 and text:sub(1, 300) .. "..." or text)
+	elseif kind == "Instance" then
+		return pathOf(value)
+	elseif kind == "number" then
+		return clean(string.format("%.10g", value))
+	end
+
+	return kind == "boolean" and tostring(value) or kind .. "(" .. tostring(value) .. ")"
+end
+
+------------------------------------------------------------------------ Collecte
+
+local Found
+
+local function isForeign(instance)
+	local class = instance.ClassName
+
+	if class ~= "Player" and class ~= "Model" then
+		return false
+	end
+
+	for _, player in ipairs(players:GetPlayers()) do
+		if player ~= localPlayer and (instance == player or instance == player.Character) then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function addGrouped(groups, path, text)
+	local key = path:gsub("%x%x%x%x%x%x%x%x%-[%x%-]+", "#"):gsub("%d+", "#")
+	local group = groups[key]
+
+	if not group and #groups >= GROUP_LIMIT then
+		return
+	elseif not group then
+		group = { path = path, count = 0, examples = {} }
+		groups[key] = group
+		table.insert(groups, group)
+	end
+
+	group.count = group.count + 1
+
+	if #group.examples < 3 then
+		table.insert(group.examples, { path = path, text = text })
+	end
+end
+
+local function inspect(instance)
+	local class = instance.ClassName
+
+	if instance:IsA("LuaSourceContainer") then
+		if class ~= "CoreScript" and not Found.seen[instance] then
+			Found.seen[instance] = true
+			table.insert(Found.scripts, instance)
+		end
+	elseif REMOTES[class] then
+		table.insert(Found.remotes, class .. string.rep(" ", 23 - #class) .. pathOf(instance))
+	elseif BINDABLES[class] then
+		table.insert(Found.bindables, class .. string.rep(" ", 23 - #class) .. pathOf(instance))
+	elseif class == "ProximityPrompt" then
+		local text = string.format("%q / %q  touche %s  maintien %.2gs  portée %.3g  %s", clean(instance.ObjectText), clean(instance.ActionText), instance.KeyboardKeyCode.Name, instance.HoldDuration, instance.MaxActivationDistance, instance.Enabled and "actif" or "inactif")
+		addGrouped(Found.prompts, pathOf(instance), text)
+	elseif class == "ClickDetector" then
+		addGrouped(Found.clicks, pathOf(instance), string.format("portée %.3g", instance.MaxActivationDistance))
+	elseif instance:IsA("ValueBase") then
+		addGrouped(Found.values, pathOf(instance), describe(instance.Value))
+	elseif class == "TextLabel" or class == "TextButton" or class == "TextBox" then
+		local text = clean(instance.Text, true):gsub("%s+", " ")
+
+		if #text > 1 and not Found.texts[text] then
+			Found.texts[text] = true
+			table.insert(Found.texts, { path = pathOf(instance), text = text })
+		end
+	end
+
+	local attributes = instance:GetAttributes()
+
+	if next(attributes) ~= nil then
+		local names, parts = {}, {}
+
+		for name in pairs(attributes) do
+			table.insert(names, name)
+		end
+
+		table.sort(names)
+
+		for _, name in ipairs(names) do
+			table.insert(parts, name .. " = " .. describe(attributes[name]))
+		end
+
+		addGrouped(Found.attributes, pathOf(instance), table.concat(parts, "\n        "))
+	end
+end
+
+local function walk(instance)
+	if State.stopped or isForeign(instance) then
+		return
+	end
+
+	State.done = State.done + 1
+	pcall(inspect, instance)
+	pace()
+
+	for _, child in ipairs(instance:GetChildren()) do
+		walk(child)
+	end
+end
+
+local function services()
+	local list = {}
+
+	for _, service in ipairs(game:GetChildren()) do
+		local ok, name = pcall(function()
+			return service.ClassName
+		end)
+
+		if ok and not IGNORED_ROOTS[name] then
+			table.insert(list, service)
+		end
+	end
+
+	return list
+end
+
+local function isCore(instance)
+	for _, name in ipairs({ "CoreGui", "CorePackages" }) do
+		local ok, inside = pcall(function()
+			return instance:IsDescendantOf(game:GetService(name))
+		end)
+
+		if ok and inside then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function collect()
+	setPhase("Exploration du jeu")
+	Found = { seen = {}, scripts = {}, remotes = {}, bindables = {}, prompts = {}, clicks = {}, values = {}, texts = {}, attributes = {} }
+
+	for _, service in ipairs(services()) do
+		State.detail = service.Name
+		pcall(walk, service)
+	end
+
+	-- Hidden or detached objects only show up through the executor.
+	for _, source in ipairs({ getnilinstances or false, getscripts or false, getloadedmodules or false, getrunningscripts or false }) do
+		local ok, list = false, nil
+
+		if source then
+			ok, list = pcall(source)
+		end
+
+		for _, instance in ipairs(ok and type(list) == "table" and list or {}) do
+			pace()
+
+			if typeof(instance) == "Instance" and not Found.seen[instance] and not isCore(instance) then
+				local class = instance.ClassName
+
+				if instance:IsA("LuaSourceContainer") or instance.Parent == nil and (REMOTES[class] or BINDABLES[class]) then
+					pcall(inspect, instance)
+					Found.seen[instance] = true
+				end
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------ Code
+
+local function hash(data)
+	local source = buffer.fromstring(data)
+	local size = buffer.len(source)
+	local first, second = 5381, 52711
+
+	for at = 0, size - 4, 4 do
+		local word = buffer.readu32(source, at)
+		first = bit32.bxor(bit32.lrotate(first, 5), word) * 5 % 4294967296
+		second = bit32.bxor(bit32.lrotate(second, 7), word) * 3 % 4294967296
+
+		if at % 65536 == 0 then
+			pace()
+		end
+	end
+
+	for at = size - size % 4, size - 1 do
+		first = (first * 33 + buffer.readu8(source, at)) % 4294967296
+	end
+
+	return string.format("%08x%08x_%d", first, second, size)
+end
+
+local function readBytecode(instance)
+	if not getBytecode then
+		return
+	end
+
+	local ok, bytecode = pcall(getBytecode, instance)
+	return ok and type(bytecode) == "string" and #bytecode > 0 and bytecode or nil
+end
+
+-- An API in trouble answers with an error page instead of code.
+local function isBroken(source)
+	if type(source) ~= "string" or #source < 3 then
+		return "réponse vide"
+	end
+
+	local head = source:sub(1, 600):lower()
+
+	if head:find("<!doctype", 1, true) or head:find("<html", 1, true) then
+		return "page d'erreur au lieu du code (" .. (head:match("error code:? ?(%d+)") or head:match("| ?(5%d%d)") or "serveur en panne") .. ")"
+	end
+
+	local line = #source < 400 and head or head:match("^%s*(%-%-[^\n]*)") or ""
+
+	for _, sign in ipairs({ "api request error", "unable to decompress", "failed to decompile", "decompilation failed", "rate limit", "too many requests", "bad gateway", "error code", "timed out", "timeout", "could not decompile" }) do
+		if line:find(sign, 1, true) then
+			return sign
+		end
+	end
+end
+
+local function callDecompiler(instance)
+	local finished, ok, result = false, false, nil
+
+	task.spawn(function()
+		ok, result = pcall(readScript, instance)
+		finished = true
+	end)
+
+	local limit = os.clock() + Config.Timeout
+
+	while not finished do
+		if os.clock() > limit then
+			return nil, "pas de réponse"
+		end
+
+		task.wait(0.03)
+	end
+
+	if not ok then
+		return nil, "erreur : " .. tostring(result):sub(1, 120)
+	end
+
+	local reason = isBroken(result)
+	return not reason and result or nil, reason
+end
+
+-- The code files double as save: every finished script is appended at once,
+-- and read back at the next start.
+local Saved, Suspects = {}, {}
+local partIndex, partSize = 1, 0
+
+local function partName(index)
+	return string.format("code_%02d.lua", index)
+end
+
+local function formatJob(job)
+	local lines = { "--@@ " .. job.key .. " " .. #job.source .. " " .. job.kind, "-- " .. job.path .. "  (" .. job.class .. ", " .. job.kind .. ")" }
+
+	for copy = 1, math.min(#job.copies, 5) do
+		table.insert(lines, "-- copie : " .. job.copies[copy])
+	end
+
+	if #job.copies > 5 then
+		table.insert(lines, "-- ... et " .. #job.copies - 5 .. " autres copies identiques")
+	end
+
+	return table.concat(lines, "\n") .. "\n\n" .. job.source .. "\n\n"
+end
+
+local function appendJob(job)
+	local text = formatJob(job)
+
+	if partSize > 0 and partSize + #text > Config.PartSize then
+		partIndex, partSize = partIndex + 1, 0
+	end
+
+	partSize = partSize + #text
+	local path = root .. "/" .. partName(partIndex)
+	pcall(appendfile or function() end, path, text)
+end
+
+local function loadSaved()
+	Saved, partIndex, partSize = {}, 1, 0
+
+	while isfile and readfile and isfile(root .. "/" .. partName(partIndex)) do
+		local data = readfile(root .. "/" .. partName(partIndex))
+		local at = 1
+
+		while true do
+			local _, stop, key, size, kind = data:find("%-%-@@ (%S+) (%d+) (%S+)\n", at)
+			local _, blank = data:find("\n\n", stop or 1, true)
+
+			if not stop or not blank then
+				break
+			end
+
+			local source = data:sub(blank + 1, blank + tonumber(size))
+
+			-- A crash can cut the last script in half.
+			if #source == tonumber(size) and kind ~= "ignoré" and not (Saved[key] and Saved[key].kind == "décompilé") then
+				Saved[key] = { source = source, kind = kind }
+			end
+
+			at = blank + #source + 1
+			pace()
+		end
+
+		partSize = #data
+		partIndex = partIndex + 1
+	end
+
+	partIndex = math.max(1, partIndex - 1)
+end
+
+local function saveSuspects()
+	local lines = {}
+
+	for key, count in pairs(Suspects) do
+		table.insert(lines, key .. " " .. count)
+	end
+
+	pcall(writefile, root .. "/en_cours.txt", table.concat(lines, "\n"))
+end
+
+-- Scripts being read when the game crashed are still listed in this file.
+local function loadSuspects()
+	Suspects = {}
+	local file = root .. "/en_cours.txt"
+	local found = 0
+
+	if isfile and readfile and isfile(file) then
+		for key, count in readfile(file):gmatch("(%S+) (%d+)") do
+			Suspects[key] = tonumber(count)
+			found = found + 1
+		end
+	end
+
+	return found
+end
+
+local function canDecompile()
+	return Config.Decompile and readScript ~= nil and Breaker.trips < BREAKER_TRIPS and os.clock() >= Breaker.resumeAt and not State.stopped
+end
+
+local function decompileJob(job)
+	for attempt = 1, Config.Retries do
+		if not canDecompile() then
+			return
+		end
+
+		local source, reason = callDecompiler(job.instance)
+		task.wait(Config.Delay)
+
+		if source then
+			Breaker.fails = 0
+			job.source, job.kind = source, "décompilé"
+			return
+		end
+
+		job.reason, Breaker.reason = reason, reason
+		Breaker.fails = Breaker.fails + 1
+
+		-- Several failures in a row: the service is down, not the script.
+		if Breaker.fails >= BREAKER_FAILS then
+			Breaker.fails, Breaker.trips = 0, Breaker.trips + 1
+			Breaker.resumeAt = os.clock() + BREAKER_PAUSE
+			print("[Dumper] API de décompilation en panne (" .. tostring(reason) .. ") : je continue avec le pseudo-code local.")
+		elseif attempt < Config.Retries then
+			task.wait(2 ^ attempt * 0.5)
+		end
+	end
+end
+
+local isLifting = false
+
+local function liftJob(job)
+	local bytecode = readBytecode(job.instance)
+
+	if not bytecode then
+		return
+	end
+
+	-- One at a time: rebuilding a script takes far more memory than its size.
+	while isLifting do
+		task.wait()
+	end
+
+	local text, reason
+
+	if #bytecode <= Config.MaxScript then
+		isLifting = true
+		text, reason = Lifter.run(bytecode, pace)
+		isLifting = false
+	else
+		reason = "script trop gros, " .. math.floor(#bytecode / 1000) .. " Ko, sûrement des données"
+	end
+
+	if text then
+		job.source, job.kind = text, "pseudo-code"
+	else
+		job.source, job.kind = "--[==[ Non reconstruit (" .. tostring(reason):gsub("%]=*%]", "") .. "). Textes trouvés dedans :\n" .. Lifter.strings(bytecode:sub(1, STRINGS_LIMIT * 10)):gsub("%]=*%]", ""):sub(1, STRINGS_LIMIT) .. "\n]==]", "textes"
+	end
+end
+
+local function runWorkers(jobs, work, workers)
+	local nextIndex, active = 1, 0
+
+	for _ = 1, math.max(1, workers) do
+		active = active + 1
+
+		task.spawn(function()
+			while nextIndex <= #jobs and not State.stopped do
+				local job = jobs[nextIndex]
+				nextIndex = nextIndex + 1
+				State.detail = job.path
+				local ok, reason = pcall(work, job)
+
+				if not ok then
+					job.reason = tostring(reason)
+				end
+
+				State.done = State.done + 1
+				pace()
+			end
+
+			active = active - 1
+		end)
+	end
+
+	while active > 0 do
+		task.wait(0.05)
+	end
+end
+
+local function isRobloxScript(instance)
+	local current = instance
+
+	while current and current ~= game do
+		if ROBLOX_SCRIPTS[current.Name] then
+			return true
+		end
+
+		current = current.Parent
+	end
+
+	return false
+end
+
+local function prepareJobs()
+	setPhase("Tri des scripts", #Found.scripts)
+	local jobs, byKey, hidden, skipped = {}, {}, {}, 0
+
+	for _, instance in ipairs(Found.scripts) do
+		if State.stopped then
+			break
+		end
+
+		pace()
+		State.done = State.done + 1
+
+		if Config.SkipRoblox and isRobloxScript(instance) then
+			skipped = skipped + 1
+		else
+			local path = pathOf(instance)
+			local bytecode = readBytecode(instance)
+			local key = bytecode and hash(bytecode)
+			-- LocalScript inherits from Script, hence the exact class.
+			local isServer = instance.ClassName == "Script" and instance.RunContext ~= Enum.RunContext.Client
+
+			if key and byKey[key] then
+				table.insert(byKey[key].copies, path)
+			elseif not bytecode and (getBytecode or isServer) then
+				table.insert(hidden, instance.ClassName .. "  " .. path)
+			else
+				local job = { instance = instance, path = path, class = instance.ClassName, key = key or "p" .. hash(path), size = bytecode and #bytecode or 0, copies = {} }
+				table.insert(jobs, job)
+
+				if key then
+					byKey[key] = job
+				end
+			end
+		end
+	end
+
+	-- Short scripts first: a failing API is noticed sooner.
+	table.sort(jobs, function(first, second)
+		if first.size ~= second.size then
+			return first.size < second.size
+		end
+
+		return first.path < second.path
+	end)
+
+	return jobs, hidden, skipped
+end
+
+local function readCode(jobs, crashes)
+	setPhase("Lecture du code", #jobs)
+	-- After a crash, go slower.
+	local workers = crashes > 0 and 1 or Config.Workers
+
+	local function guarded(job, work)
+		local count = Suspects[job.key]
+		Suspects[job.key] = (count or 0) + 1
+		saveSuspects()
+		local ok, reason = pcall(work, job)
+		Suspects[job.key] = count
+		saveSuspects()
+
+		if not ok then
+			job.reason = tostring(reason)
+		end
+	end
+
+	runWorkers(jobs, function(job)
+		local saved = Saved[job.key]
+		local old = root .. "/cache/" .. job.key .. ".lua"
+		local count = Suspects[job.key] or 0
+
+		if saved then
+			job.source, job.kind = saved.source, saved.kind
+			return
+		elseif isfile and readfile and isfile(old) then
+			-- First version of this dumper: one file per script.
+			job.source, job.kind, job.old = readfile(old), "décompilé", old
+		elseif count >= 2 then
+			job.source, job.kind = "-- Ignoré : le jeu a planté " .. count .. " fois pendant la lecture de ce script.", "ignoré"
+		else
+			guarded(job, function()
+				if count == 0 then
+					decompileJob(job)
+				end
+
+				if not job.source then
+					liftJob(job)
+				end
+			end)
+		end
+
+		if job.source then
+			appendJob(job)
+		end
+	end, workers)
+
+	if not (Config.Decompile and readScript) then
+		return
+	end
+
+	local missing = {}
+
+	for _, job in ipairs(jobs) do
+		if job.kind ~= "décompilé" and not Suspects[job.key] then
+			table.insert(missing, job)
+		end
+	end
+
+	-- The service often comes back quickly: give the rest a second chance.
+	if #missing > 0 and Breaker.trips < BREAKER_TRIPS and not State.stopped then
+		setPhase("Deuxième essai", #missing)
+
+		while os.clock() < Breaker.resumeAt and not State.stopped do
+			State.detail = "API en pause, reprise dans " .. math.ceil(Breaker.resumeAt - os.clock()) .. " s"
+			task.wait(0.2)
+		end
+
+		runWorkers(missing, function(job)
+			if canDecompile() then
+				guarded(job, decompileJob)
+
+				if job.kind == "décompilé" then
+					appendJob(job)
+				end
+			end
+		end, workers)
+	end
+end
+
+------------------------------------------------------------------------ Fichiers
+
+-- Lines of the scripts that talk to the server.
+local function findCalls(jobs)
+	setPhase("Recherche des appels de remotes", #jobs)
+	local calls = {}
+
+	for index, job in ipairs(jobs) do
+		State.done = index
+		local number, listed = 0, 0
+		pace()
+
+		for line in ((job.source or "") .. "\n"):gmatch("(.-)\r?\n") do
+			number = number + 1
+
+			if number % 500 == 0 then
+				pace()
+			end
+
+			for _, call in ipairs(CALLS) do
+				if listed < 200 and line:find(call, 1, true) then
+					if listed == 0 then
+						table.insert(calls, "\n" .. job.path)
+					end
+
+					listed = listed + 1
+					table.insert(calls, string.format("    %5d  %s", number, line:match("^%s*(.-)%s*$"):sub(1, 220)))
+					break
+				end
+			end
+		end
+	end
+
+	return calls
+end
+
+-- Final version of the code files: sorted, each script once.
+local function writeCode(jobs)
+	setPhase("Écriture du code", #jobs)
+	local part, size, count = {}, 0, 0
+	local before, isSafe = partIndex, true
+
+	-- A partial list must not replace files that hold more.
+	if State.stopped and appendfile then
+		return partIndex
+	end
+
+	table.sort(jobs, function(first, second)
+		return first.path < second.path
+	end)
+
+	local function flush()
+		if #part > 0 then
+			count = count + 1
+			isSafe = save(partName(count), table.concat(part)) and isSafe
+			part, size = {}, 0
+			task.wait()
+		end
+	end
+
+	for index, job in ipairs(jobs) do
+		State.done = index
+		pace()
+
+		if job.source then
+			local text = formatJob(job)
+
+			if size + #text > Config.PartSize then
+				flush()
+			end
+
+			table.insert(part, text)
+			size = size + #text
+		end
+	end
+
+	flush()
+
+	for index = count + 1, before do
+		if delfile and isfile and isfile(root .. "/" .. partName(index)) then
+			pcall(delfile, root .. "/" .. partName(index))
+		end
+	end
+
+	-- Files of the first version, now copied into code_XX.lua.
+	for _, job in ipairs(isSafe and delfile and jobs or {}) do
+		if job.old then
+			pcall(delfile, job.old)
+		end
+	end
+
+	if delfolder and listfiles and isfolder(root .. "/cache") and #listfiles(root .. "/cache") == 0 then
+		pcall(delfolder, root .. "/cache")
+	end
+
+	return count
+end
+
+local function section(lines, title)
+	table.insert(lines, (#lines > 0 and "\n" or "") .. "==== " .. title .. " ====")
+end
+
+local function writeGroups(lines, title, groups)
+	section(lines, title .. " (" .. #groups .. " groupes)")
+
+	table.sort(groups, function(first, second)
+		return first.path < second.path
+	end)
+
+	for _, group in ipairs(groups) do
+		pace()
+
+		for _, example in ipairs(group.examples) do
+			table.insert(lines, example.path)
+			table.insert(lines, "        " .. example.text)
+		end
+
+		if group.count > #group.examples then
+			table.insert(lines, "        ... x" .. group.count .. " du même genre")
+		end
+	end
+end
+
+local function writeInfos(lines, name)
+	section(lines, "Jeu")
+
+	for _, entry in ipairs({
+		{ "Nom", name },
+		{ "PlaceId", game.PlaceId },
+		{ "UniverseId", game.GameId },
+		{ "Version", game.PlaceVersion },
+		{ "Créateur", game.CreatorType.Name .. " " .. game.CreatorId },
+		{ "Joueurs max", players.MaxPlayers },
+		{ "Gravité", workspace.Gravity },
+		{ "StreamingEnabled", workspace.StreamingEnabled },
+	}) do
+		table.insert(lines, entry[1] .. " : " .. tostring(entry[2]))
+	end
+
+	section(lines, "Tags CollectionService")
+	local ok, tags = pcall(function()
+		return collectionService:GetAllTags()
+	end)
+
+	for _, tag in ipairs(ok and tags or {}) do
+		local tagged = collectionService:GetTagged(tag)
+		table.insert(lines, string.format("%s  x%d%s", clean(tag), #tagged, tagged[1] and "  ex. " .. pathOf(tagged[1]) or ""))
+		pace()
+	end
+end
+
+-- Everything about the game except its code and tree, in one file.
+local function writeFacts(name, calls)
+	setPhase("Écriture de jeu.txt")
+	local lines = {}
+	pcall(writeInfos, lines, name)
+	table.sort(Found.remotes)
+	table.sort(Found.bindables)
+	section(lines, "Remotes (" .. #Found.remotes .. ")")
+	table.move(Found.remotes, 1, #Found.remotes, #lines + 1, lines)
+	section(lines, "Où le code les utilise (numéro de ligne dans le script)")
+	table.move(calls, 1, #calls, #lines + 1, lines)
+	section(lines, "Bindables (" .. #Found.bindables .. ")")
+	table.move(Found.bindables, 1, #Found.bindables, #lines + 1, lines)
+	writeGroups(lines, "ProximityPrompts", Found.prompts)
+	writeGroups(lines, "ClickDetectors", Found.clicks)
+	writeGroups(lines, "Attributs", Found.attributes)
+	writeGroups(lines, "Objets Value", Found.values)
+	section(lines, "Textes affichés (" .. #Found.texts .. ")")
+
+	table.sort(Found.texts, function(first, second)
+		return first.path < second.path
+	end)
+
+	for _, entry in ipairs(Found.texts) do
+		table.insert(lines, entry.path .. "\n        " .. entry.text:sub(1, 400))
+	end
+
+	save("jeu.txt", lines)
+end
+
+-- Repeated siblings (Part1, Part2...) are shown once, with their count.
+local function writeTree()
+	setPhase("Écriture de l'arbre")
+	local lines = {}
+
+	local function visit(instance, depth)
+		if State.stopped or #lines >= Config.TreeLines or isForeign(instance) then
+			return
+		end
+
+		pace()
+		local groups, order = {}, {}
+
+		for _, child in ipairs(instance:GetChildren()) do
+			local key = child.ClassName .. child.Name:gsub("%d+", "#")
+
+			if not groups[key] then
+				groups[key] = {}
+				table.insert(order, groups[key])
+			end
+
+			table.insert(groups[key], child)
+		end
+
+		for _, group in ipairs(order) do
+			local shown = #group > 4 and 1 or #group
+
+			for index = 1, shown do
+				if #lines >= Config.TreeLines then
+					return
+				end
+
+				local child = group[index]
+				State.done = #lines
+				table.insert(lines, string.rep("  ", depth) .. (child == localPlayer and "LocalPlayer" or clean(child.Name)) .. "  [" .. child.ClassName .. "]" .. (shown < #group and "  x" .. #group or ""))
+				visit(child, depth + 1)
+			end
+		end
+	end
+
+	for _, service in ipairs(services()) do
+		State.detail = service.Name
+		table.insert(lines, service.Name .. "  [" .. service.ClassName .. "]")
+		pcall(visit, service, 1)
+	end
+
+	if #lines >= Config.TreeLines then
+		table.insert(lines, "... coupé à " .. Config.TreeLines .. " lignes (Config.TreeLines)")
+	end
+
+	save("arbre.txt", lines)
+end
+
+local function writeReport(jobs, hidden, skipped, parts, name, started)
+	local count, copies, failures = {}, 0, {}
+
+	for _, job in ipairs(jobs) do
+		local kind = job.kind or "échec"
+		count[kind] = (count[kind] or 0) + 1
+		copies = copies + #job.copies
+
+		if not job.source then
+			table.insert(failures, job.path .. "  (" .. tostring(job.reason or State.stopped and "arrêté avant" or "ni décompilateur ni bytecode") .. ")")
+		end
+	end
+
+	local lines = {
+		"Dump de " .. name .. " (" .. game.PlaceId .. ")",
+		State.stopped and "ARRÊTÉ AVANT LA FIN : relance le script pour compléter." or "Terminé.",
+		string.format("Durée : %d s", os.clock() - started),
+		"",
+		"Scripts uniques        : " .. #jobs .. "  (+ " .. copies .. " copies identiques regroupées)",
+		"  décompilés           : " .. (count["décompilé"] or 0),
+		"  pseudo-code local    : " .. (count["pseudo-code"] or 0),
+		"  textes seuls         : " .. (count["textes"] or 0),
+		"  ignorés (plantage)   : " .. (count["ignoré"] or 0),
+		"  échecs               : " .. #failures,
+		"Scripts Roblox ignorés : " .. skipped,
+		"Scripts inaccessibles  : " .. #hidden .. "  (ils tournent sur le serveur, leur code n'est jamais envoyé au client)",
+		"Remotes                : " .. #Found.remotes,
+		"",
+		"code_01.lua" .. (parts > 1 and " ... " .. partName(parts) or "") .. " : tout le code, un bloc par script",
+		"jeu.txt     : infos, remotes et leurs utilisations, prompts, attributs, valeurs, textes",
+		Config.Tree and "arbre.txt   : arborescence" or "",
+		"",
+		workspace.StreamingEnabled and "Ce jeu charge la map par morceaux : seule la zone proche de toi est dans l'arbre et les listes.\n" or "",
+		"Le pseudo-code vient du bytecode : il suit la logique du script, mais les noms",
+		"des variables locales sont perdus. Un « goto » y remplace un saut que Luau n'écrit pas.",
+	}
+
+	if Breaker.reason and (count["décompilé"] or 0) < #jobs then
+		table.insert(lines, "\nDernière erreur du décompilateur : " .. Breaker.reason .. "\nRelance plus tard : seuls les scripts manquants seront redemandés.")
+	end
+
+	if next(Suspects) ~= nil then
+		section(lines, "Lus pendant un plantage du jeu (l'API n'est plus utilisée pour eux ; supprime en_cours.txt pour réessayer)")
+
+		for _, job in ipairs(jobs) do
+			if Suspects[job.key] then
+				table.insert(lines, job.path .. "  (" .. Suspects[job.key] .. " fois)")
+			end
+		end
+	end
+
+	if #failures > 0 then
+		section(lines, "Échecs")
+		table.move(failures, 1, #failures, #lines + 1, lines)
+	end
+
+	if #hidden > 0 then
+		section(lines, "Inaccessibles")
+		table.sort(hidden)
+		table.move(hidden, 1, #hidden, #lines + 1, lines)
+	end
+
+	save("LISEZMOI.txt", lines)
+	return string.format("%d décompilés, %d pseudo-code, %d échecs", count["décompilé"] or 0, count["pseudo-code"] or 0, #failures + (count["textes"] or 0) + (count["ignoré"] or 0))
+end
+
+local function dump()
+	local started = os.clock()
+	Breaker.fails, Breaker.trips, Breaker.resumeAt, Breaker.reason = 0, 0, 0, nil
+	setPhase("Préparation")
+
+	local ok, product = pcall(function()
+		return marketplaceService:GetProductInfo(game.PlaceId)
+	end)
+
+	local name = ok and type(product) == "table" and product.Name or game.Name
+	local short = name:gsub("[^%w]+", "_"):gsub("^_+", ""):gsub("_+$", ""):sub(1, 40)
+	root = Config.Folder .. "/" .. game.PlaceId .. (short ~= "" and "_" .. short or "")
+
+	ensureFolder(Config.Folder)
+	ensureFolder(root)
+	loadSecrets()
+	loadSaved()
+	local crashes = loadSuspects()
+
+	if crashes > 0 then
+		print("[Dumper] Le dernier dump a planté : je reprends où il s'est arrêté, plus doucement.")
+	end
+
+	-- The lists go first: a crash while reading code must not lose them.
+	collect()
+	writeFacts(name, {})
+
+	if Config.Tree and not State.stopped then
+		writeTree()
+	end
+
+	local jobs, hidden, skipped = prepareJobs()
+	readCode(jobs, crashes)
+	local parts = writeCode(jobs)
+	writeFacts(name, findCalls(jobs))
+
+	if next(Suspects) == nil and delfile and isfile and isfile(root .. "/en_cours.txt") then
+		pcall(delfile, root .. "/en_cours.txt")
+	end
+
+	local summary = writeReport(jobs, hidden, skipped, parts, name, started)
+	setPhase(State.stopped and "Arrêté, partie faite enregistrée" or "Terminé")
+	State.detail = summary .. "  ->  workspace/" .. root
+	State.done, State.total = 1, 1
+	print("[Dumper] " .. State.detail)
+end
+
+local function start()
+	if State.running then
+		return
+	end
+
+	State.running, State.paused, State.stopped = true, false, false
+
+	task.spawn(function()
+		local ok, reason = pcall(dump)
+
+		if not ok then
+			State.phase, State.detail = "Erreur", tostring(reason)
+			warn("[Dumper] " .. tostring(reason))
+		end
+
+		State.running = false
+	end)
+end
+
+------------------------------------------------------------------------ Interface
+
+local function create(class, properties, parent)
+	local instance = Instance.new(class)
+
+	for key, value in pairs(properties) do
+		instance[key] = value
+	end
+
+	instance.Parent = parent
+	return instance
+end
+
+local function buildInterface()
+	local gui = create("ScreenGui", { Name = "Dumper", ResetOnSpawn = false, DisplayOrder = 1000 }, gethui and gethui() or coreGui)
+	local frame = create("Frame", { Size = UDim2.fromOffset(380, 214), Position = UDim2.new(0.5, -190, 0.12, 0), BackgroundColor3 = Color3.fromRGB(24, 25, 31), BorderSizePixel = 0, Active = true }, gui)
+	create("UICorner", { CornerRadius = UDim.new(0, 8) }, frame)
+
+	local function label(text, y, height, size, color)
+		return create("TextLabel", { Text = text, Position = UDim2.fromOffset(14, y), Size = UDim2.new(1, -28, 0, height), BackgroundTransparency = 1, TextColor3 = color, TextSize = size, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true, TextTruncate = Enum.TextTruncate.AtEnd }, frame)
+	end
+
+	local function button(text, x, y, width, callback)
+		local instance = create("TextButton", { Text = text, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(width, 28), BackgroundColor3 = Color3.fromRGB(45, 48, 60), BorderSizePixel = 0, TextColor3 = Color3.new(1, 1, 1), TextSize = 13, Font = Enum.Font.Gotham }, frame)
+		create("UICorner", { CornerRadius = UDim.new(0, 6) }, instance)
+		instance.MouseButton1Click:Connect(callback)
+		return instance
+	end
+
+	label("Dumper universel", 8, 22, 16, Color3.new(1, 1, 1))
+	local phase = label("", 34, 18, 14, Color3.fromRGB(150, 200, 255))
+	local detail = label("", 54, 34, 12, Color3.fromRGB(170, 172, 182))
+	local track = create("Frame", { Position = UDim2.fromOffset(14, 94), Size = UDim2.new(1, -28, 0, 8), BackgroundColor3 = Color3.fromRGB(45, 48, 60), BorderSizePixel 
